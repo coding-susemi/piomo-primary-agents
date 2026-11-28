@@ -354,6 +354,25 @@ export function createOrchestrator(pi, options = {}) {
     return result;
   }
 
+  /**
+   * Pin-only resolution for a native plan request. Memory and the lane chain
+   * are excluded: a missing or unusable preset must fail loudly instead of
+   * silently running the plan on a substitute model.
+   */
+  function resolvePinOnly(agentId) {
+    const agent = roster?.agents?.[agentId];
+    if (!agent?.pin) return null;
+    const blockedLane = { [agent.lane]: { models: [{ model: '\0piomo-pin-only' }] } };
+    const resolved = resolve({
+      agentId,
+      roster,
+      memory: null,
+      laneOverrides: blockedLane,
+      registry: registryAdapter(ctxRef?.modelRegistry),
+    });
+    return resolved.unavailable || resolved.origin !== 'pin' ? null : resolved;
+  }
+
   function rosterRev(agentId) {
     const rev = roster?.agents?.[agentId]?.rev;
     return Number.isInteger(rev) ? rev : 0;
@@ -546,45 +565,65 @@ export function createOrchestrator(pi, options = {}) {
     return `이 도구는 ${DISPLAY[agentId] ?? agentId}에게 막혀 있어요. / This tool is blocked for this agent. (${detail})`;
   }
 
-  async function doSwitch(targetId, switchOptions) {
+  async function doSwitch(targetId, switchOptions = {}) {
     completePending();
     refreshContext();
     reconcileMemoryNow();
 
-    if (targetId === current) return { switched: false, reason: 'same' };
-
-    const availability = computeAvailability();
+    const pinOnly = switchOptions.pinOnly === true;
     let destination = targetId;
-    let resolved = availability[destination];
+    let resolved;
 
-    if (switchOptions.source === 'tab' && resolved?.unavailable) {
-      const skipped = [];
-      let candidate = destination;
-      for (let step = 0; step < RING.length; step += 1) {
-        if (!availability[candidate]?.unavailable) break;
-        skipped.push(candidate);
-        candidate = nextAgent(candidate);
+    if (pinOnly) {
+      resolved = resolvePinOnly(destination);
+      if (!resolved) return { switched: false, reason: 'pin-unavailable' };
+      if (destination === current) {
+        const applied = await applySessionModel(resolved, ctxRef);
+        if (!applied) return { switched: false, reason: 'model-switch-failed' };
+        return {
+          switched: true,
+          agentId: destination,
+          reason: 'same',
+          pending: false,
+          modelApplied: true,
+          resolved,
+        };
       }
-      if (skipped.length >= RING.length || availability[candidate]?.unavailable) {
-        notify(ctxRef, `사용할 수 있는 에이전트가 없어요(${skipped.map(id => DISPLAY[id]).join(', ')}).`, 'warning');
-        return { switched: false, reason: 'unavailable' };
-      }
-      if (candidate === current) {
-        notify(ctxRef, unavailableNotice(destination, resolved.reason), 'info');
-        return { switched: false, reason: 'unavailable' };
-      }
-      notify(
-        ctxRef,
-        `${skipped.map(id => unavailableNotice(id, availability[id].reason)).join(' ')} ${DISPLAY[candidate]}로 전환했어요.`,
-        'info',
-      );
-      destination = candidate;
+    } else {
+      if (destination === current) return { switched: false, reason: 'same' };
+
+      const availability = computeAvailability();
       resolved = availability[destination];
-    }
 
-    if (resolved?.unavailable) {
-      notify(ctxRef, unavailableNotice(destination, resolved.reason), 'warning');
-      return { switched: false, reason: 'unavailable' };
+      if (switchOptions.source === 'tab' && resolved?.unavailable) {
+        const skipped = [];
+        let candidate = destination;
+        for (let step = 0; step < RING.length; step += 1) {
+          if (!availability[candidate]?.unavailable) break;
+          skipped.push(candidate);
+          candidate = nextAgent(candidate);
+        }
+        if (skipped.length >= RING.length || availability[candidate]?.unavailable) {
+          notify(ctxRef, `사용할 수 있는 에이전트가 없어요(${skipped.map(id => DISPLAY[id]).join(', ')}).`, 'warning');
+          return { switched: false, reason: 'unavailable' };
+        }
+        if (candidate === current) {
+          notify(ctxRef, unavailableNotice(destination, resolved.reason), 'info');
+          return { switched: false, reason: 'unavailable' };
+        }
+        notify(
+          ctxRef,
+          `${skipped.map(id => unavailableNotice(id, availability[id].reason)).join(' ')} ${DISPLAY[candidate]}로 전환했어요.`,
+          'info',
+        );
+        destination = candidate;
+        resolved = availability[destination];
+      }
+
+      if (resolved?.unavailable) {
+        notify(ctxRef, unavailableNotice(destination, resolved.reason), 'warning');
+        return { switched: false, reason: 'unavailable' };
+      }
     }
 
     const model = findModel(ctxRef, resolved.provider, resolved.modelId);
@@ -597,28 +636,19 @@ export function createOrchestrator(pi, options = {}) {
     try {
       ok = await pi.setSessionModel(model);
     } catch (error) {
-      // IS-4: Hephaestus is entered only on GPT. A refused or thrown switch
-      // leaves the previous non-GPT model live, so entering would install the
-      // Hephaestus identity and overlay on a non-GPT model.
-      if (destination === 'hephaestus') {
-        notify(ctxRef, `모델을 바꾸지 못했어요: ${error.message}`, 'warning');
-        return { switched: false, reason: 'model-switch-failed' };
-      }
       notify(ctxRef, `모델을 바꾸지 못했어요: ${error.message}`, 'warning');
+      return { switched: false, reason: 'model-switch-failed' };
     }
     if (ok === false) {
-      if (destination === 'hephaestus') {
-        notify(ctxRef, `모델을 바꾸지 못했어요: ${resolved.provider}/${resolved.modelId}`, 'warning');
-        return { switched: false, reason: 'model-switch-failed' };
-      }
+      // A failed model change must never install the destination identity: the
+      // old model would then run under the new role's name and overlay.
       notify(ctxRef, `모델을 바꾸지 못했어요: ${resolved.provider}/${resolved.modelId}`, 'warning');
+      return { switched: false, reason: 'model-switch-failed' };
     }
 
     // Verify the live model. A true return with an unchanged ctx.model is a
-    // held switch: the label stays pending until the runtime commits it. A
-    // false return is a failed switch, not a held one.
-    const matches = liveMatches(resolved.provider, resolved.modelId);
-    const held = ok !== false && !matches;
+    // held switch: the label stays pending until the runtime commits it.
+    const held = !liveMatches(resolved.provider, resolved.modelId);
     pendingModel = held
       ? { provider: resolved.provider, modelId: resolved.modelId, fromIndex: 0 }
       : null;
@@ -630,7 +660,7 @@ export function createOrchestrator(pi, options = {}) {
 
     if (held) pendingModel.fromIndex = getBranch().length;
     refresh();
-    return { switched: true, agentId: destination, pending: held, modelApplied: ok !== false };
+    return { switched: true, agentId: destination, pending: held, modelApplied: true, resolved };
   }
 
   function switchTo(targetId, switchOptions = {}) {
@@ -918,10 +948,39 @@ export function createOrchestrator(pi, options = {}) {
     completePending();
     reconcileMemoryNow();
 
+    if (isPlanRequestText(text)) {
+      // The host's own submit echo re-enters here: deliver that exact text and
+      // never switch or apply the preset a second time.
+      if (forwardedSubmits.has(text)) {
+        forwardedSubmits.delete(text);
+        hostSubmit?.(text, details);
+        return;
+      }
+      const switched = await switchTo('prometheus', { source: 'submit', pinOnly: true });
+      if ((!switched.switched && switched.reason !== 'same') || switched.pending
+        || switched.modelApplied === false) {
+        notify(ctx, 'Prometheus 역할·모델을 적용하지 못해 계획 요청을 넘기지 않았어요.', 'warning');
+        editor?.setText?.(text);
+        return;
+      }
+      const pin = roster?.agents?.prometheus?.pin ?? null;
+      const live = switched.resolved;
+      const applied = current === 'prometheus'
+        && live !== undefined
+        && liveMatches(live.provider, live.modelId)
+        && (pin?.thinking == null || ctx.thinkingLevel === pin.thinking);
+      if (!applied) {
+        notify(ctx, '역할·모델이 실제 세션에 적용되지 않아 계획 요청을 넘기지 않았어요.', 'warning');
+        editor?.setText?.(text);
+        return;
+      }
+      // Only a verified forward supersedes the previous execution handoff; the
+      // failure exits above keep that handoff's protection intact.
+      pendingHandoff = null;
+      forwardToHost(hostSubmit, text, details);
+      return;
+    }
     if (!isUlwExecute(text)) {
-      // A new Native plan request is unrelated to a pending execution handoff;
-      // its own planning/review work must not be blocked by the old request.
-      if (pendingHandoff && isPlanRequestText(text)) pendingHandoff = null;
       hostSubmit?.(text, details);
       return;
     }

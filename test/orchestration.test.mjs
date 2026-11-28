@@ -16,6 +16,7 @@ import {
 import {
   createGateMirror, isUlwExecute, isUlwExecuteSkillPath,
 } from '../src/core/gate-mirror.mjs';
+import { defaultRoster, setAgentPin } from '../contract/schema.mjs';
 import extension from '../src/index.mjs';
 
 const LANE_CONFIG = {
@@ -35,6 +36,9 @@ const MODELS = [
   { provider: 'gpt', id: 'gpt-lane-geeky' },
   { provider: 'gpt', id: 'gpt-lane-heavy' },
 ];
+
+const PLAN_MODELS = [...MODELS, { provider: 'sub', id: 'plan-pin' }];
+const PLAN_PIN = { provider: 'sub', modelId: 'plan-pin', thinking: 'high' };
 
 function fakeRegistry(models = MODELS) {
   const list = models.map(model => ({ provider: model.provider, id: model.id }));
@@ -187,8 +191,14 @@ function makeSession(t, options = {}) {
       log.push({ kind: 'model' });
       calls.push({ kind: 'model', provider: model.provider, modelId: model.id });
       if (typeof options.beforeModel === 'function') await options.beforeModel(model);
-      if (options.holdModel !== true) ctx.model = { provider: model.provider, id: model.id };
-      return options.modelResult ?? true;
+      const result = typeof options.modelResult === 'function'
+        ? options.modelResult(model)
+        : (options.modelResult ?? true);
+      // A refused switch (false) leaves the live model where it was.
+      if (options.holdModel !== true && result !== false) {
+        ctx.model = { provider: model.provider, id: model.id };
+      }
+      return result;
     },
     setSessionThinkingLevel(level) {
       log.push({ kind: 'thinking' });
@@ -247,6 +257,34 @@ function writePlan(sandbox, slug, fields = '') {
 
 function planPath(sandbox, slug) {
   return join(sandbox.root, '.omo', 'plans', `${slug}.md`);
+}
+
+function writePinnedRoster(sandbox, agentId, pin) {
+  const roster = setAgentPin(defaultRoster(), agentId, pin);
+  mkdirSync(join(sandbox.agentDir, 'primary-agents'), { recursive: true });
+  writeFileSync(join(sandbox.agentDir, 'primary-agents', 'roster.json'), JSON.stringify(roster), 'utf8');
+  return roster;
+}
+
+function writeAgentMemory(sandbox, agentId, roster, model, thinking) {
+  writeFileSync(join(sandbox.agentDir, 'primary-agents', 'memory', `${agentId}.json`), JSON.stringify({
+    v: 1,
+    agentId,
+    model,
+    thinking,
+    rosterRev: roster.agents[agentId].rev,
+    updatedAt: new Date().toISOString(),
+  }), 'utf8');
+}
+
+function modelCalls(session) {
+  return session.calls
+    .filter(call => call.kind === 'model')
+    .map(call => `${call.provider}/${call.modelId}`);
+}
+
+function thinkingCalls(session) {
+  return session.calls.filter(call => call.kind === 'thinking').map(call => call.level);
 }
 
 async function readPlan(session, path, body, toolCallId = 'read-1', input = { path }) {
@@ -837,7 +875,7 @@ test('a plan changed after the read blocks the delegation', async t => {
   assert.match(blocked.reason, /바뀌었어요/);
 });
 
-test('Prometheus keeps its preset and no longer rewrites or overlays input', async t => {
+test('Prometheus keeps no prompt overlay and a plain submit passes untouched', async t => {
   const session = makeSession(t);
   await session.start('resume');
   await session.commands.get('agent').handler('Prometheus', session.ctx);
@@ -850,20 +888,236 @@ test('Prometheus keeps its preset and no longer rewrites or overlays input', asy
 
   await session.ui.editor.onSubmit('계획 잡아줘');
   assert.equal(session.ui.calls.hostSubmit.at(-1).text, '계획 잡아줘');
-
-  await session.ui.editor.onSubmit('/skill:ulw-plan 계획 잡아줘');
-  assert.equal(session.orchestration.current, 'prometheus');
-  assert.equal(session.ui.calls.hostSubmit.at(-1).text, '/skill:ulw-plan 계획 잡아줘');
 });
 
-test('a Native plan request no longer switches to Prometheus', async t => {
-  const session = makeSession(t);
+test('a Native plan request switches to Prometheus, applies the pin once and forwards the text once', async t => {
+  const session = makeSession(t, { registry: fakeRegistry(PLAN_MODELS) });
+  writePinnedRoster(session.sandbox, 'prometheus', PLAN_PIN);
+  await session.start('resume');
+
+  await session.ui.editor.onSubmit('/skill:ulw-plan 새 계획');
+
+  assert.equal(session.orchestration.current, 'prometheus');
+  assert.deepEqual(entryAgents(session), ['prometheus']);
+  assert.deepEqual(modelCalls(session), ['sub/plan-pin']);
+  assert.deepEqual(thinkingCalls(session), ['high']);
+  assert.equal(session.ui.calls.hostSubmit.length, 1);
+  assert.equal(session.ui.calls.hostSubmit[0].text, '/skill:ulw-plan 새 계획');
+});
+
+test('an already-Prometheus session re-applies the pin and forwards the original text once', async t => {
+  const session = makeSession(t, {
+    branch: resumedBranch('prometheus'),
+    registry: fakeRegistry(PLAN_MODELS),
+  });
+  writePinnedRoster(session.sandbox, 'prometheus', PLAN_PIN);
+  await session.start('resume');
+
+  await session.ui.editor.onSubmit('/skill:ulw-plan 계획 잡아줘');
+
+  assert.equal(session.orchestration.current, 'prometheus');
+  assert.deepEqual(entryAgents(session), [], 'a same-role plan request adds no identity entry');
+  assert.deepEqual(modelCalls(session), ['sub/plan-pin']);
+  assert.deepEqual(thinkingCalls(session), ['high']);
+  assert.equal(session.ui.calls.hostSubmit.length, 1);
+  assert.equal(session.ui.calls.hostSubmit[0].text, '/skill:ulw-plan 계획 잡아줘');
+});
+
+test('a plan request without a preset is never forwarded to a substitute model', async t => {
+  const session = makeSession(t, { registry: fakeRegistry(MODELS) });
   await session.start('resume');
 
   await session.ui.editor.onSubmit('/skill:ulw-plan 새 계획');
 
   assert.equal(session.orchestration.current, 'sisyphus');
-  assert.equal(session.ui.calls.hostSubmit.at(-1).text, '/skill:ulw-plan 새 계획');
+  assert.deepEqual(entryAgents(session), []);
+  assert.deepEqual(modelCalls(session), []);
+  assert.equal(session.ui.calls.hostSubmit.length, 0);
+  assert.equal(session.ui.editor.getText(), '/skill:ulw-plan 새 계획');
+  assert.match(session.ui.calls.notify.at(-1).message, /넘기지 않았어요/);
+});
+
+test('a plan request whose preset model is not registered is not forwarded', async t => {
+  const session = makeSession(t, { registry: fakeRegistry(MODELS) });
+  writePinnedRoster(session.sandbox, 'prometheus', PLAN_PIN);
+  await session.start('resume');
+
+  await session.ui.editor.onSubmit('/skill:ulw-plan 새 계획');
+
+  assert.equal(session.orchestration.current, 'sisyphus');
+  assert.deepEqual(entryAgents(session), []);
+  assert.deepEqual(modelCalls(session), []);
+  assert.equal(session.ui.calls.hostSubmit.length, 0);
+  assert.equal(session.ui.editor.getText(), '/skill:ulw-plan 새 계획');
+  assert.match(session.ui.calls.notify.at(-1).message, /넘기지 않았어요/);
+});
+
+test('a refused model change keeps the old role and restores the plan text', async t => {
+  const session = makeSession(t, {
+    registry: fakeRegistry(PLAN_MODELS),
+    modelResult: false,
+  });
+  writePinnedRoster(session.sandbox, 'prometheus', PLAN_PIN);
+  await session.start('resume');
+
+  await session.ui.editor.onSubmit('/skill:ulw-plan 새 계획');
+
+  assert.equal(session.orchestration.current, 'sisyphus');
+  assert.deepEqual(entryAgents(session), [], 'a failed model change never records the target identity');
+  assert.deepEqual(modelCalls(session), ['sub/plan-pin'], 'the pin was attempted exactly once');
+  assert.equal(session.ctx.model.provider, 'runtime', 'the live model did not move');
+  assert.equal(session.ui.calls.hostSubmit.length, 0);
+  assert.equal(session.ui.editor.getText(), '/skill:ulw-plan 새 계획');
+  assert.match(session.ui.calls.notify.at(-1).message, /넘기지 않았어요/);
+});
+
+test('a held model change blocks the plan forward and restores the text', async t => {
+  const session = makeSession(t, {
+    registry: fakeRegistry(PLAN_MODELS),
+    holdModel: true,
+  });
+  writePinnedRoster(session.sandbox, 'prometheus', PLAN_PIN);
+  await session.start('resume');
+
+  await session.ui.editor.onSubmit('/skill:ulw-plan 새 계획');
+
+  assert.equal(session.orchestration.current, 'prometheus');
+  assert.deepEqual(modelCalls(session), ['sub/plan-pin']);
+  assert.equal(session.ui.calls.hostSubmit.length, 0);
+  assert.equal(session.ui.editor.getText(), '/skill:ulw-plan 새 계획');
+  assert.match(session.ui.calls.notify.at(-1).message, /넘기지 않았어요/);
+});
+
+test('pin-only resolution ignores memory and reports the pin origin', async t => {
+  const session = makeSession(t, {
+    registry: fakeRegistry([...PLAN_MODELS, { provider: 'sub', id: 'memory-model' }]),
+  });
+  const roster = writePinnedRoster(session.sandbox, 'prometheus', PLAN_PIN);
+  writeAgentMemory(session.sandbox, 'prometheus', roster, { provider: 'sub', modelId: 'memory-model' }, 'low');
+  await session.start('resume');
+
+  const result = await session.orchestration.switchTo('prometheus', { source: 'submit', pinOnly: true });
+
+  assert.equal(result.switched, true);
+  assert.equal(result.resolved.origin, 'pin');
+  assert.equal(result.resolved.modelId, 'plan-pin');
+  assert.deepEqual(modelCalls(session), ['sub/plan-pin']);
+  assert.deepEqual(thinkingCalls(session), ['high']);
+});
+
+test('a plan request survives a re-entering host with one pin application and one forward', async t => {
+  const session = makeSession(t, {
+    registry: fakeRegistry(PLAN_MODELS),
+    hostSubmitReenter: true,
+  });
+  writePinnedRoster(session.sandbox, 'prometheus', PLAN_PIN);
+  await session.start('resume');
+
+  await session.ui.editor.onSubmit('/skill:ulw-plan 재진입');
+
+  assert.deepEqual(modelCalls(session), ['sub/plan-pin']);
+  assert.deepEqual(thinkingCalls(session), ['high']);
+  assert.equal(session.ui.calls.hostSubmit.length, 1);
+  assert.equal(session.ui.calls.hostSubmit[0].text, '/skill:ulw-plan 재진입');
+  assert.equal(
+    session.ui.calls.notify.some(({ message }) => message === SUBMIT_LOCKED_NOTICE),
+    false,
+  );
+});
+
+test('a new plan request clears the previous execution handoff gate', async t => {
+  const session = makeSession(t, { registry: fakeRegistry(PLAN_MODELS) });
+  writePlan(session.sandbox, 'lead-hephaestus', 'Execution lead: hephaestus\nExecution rationale: 이유');
+  writePinnedRoster(session.sandbox, 'prometheus', PLAN_PIN);
+  await session.start('resume');
+
+  await session.ui.editor.onSubmit('/ulw-execute lead-hephaestus');
+  assert.equal(session.orchestration.current, 'hephaestus');
+  assert.equal((await taskCall(session)).block, true);
+
+  await session.ui.editor.onSubmit('/skill:ulw-plan 새 계획');
+  assert.equal(session.orchestration.current, 'prometheus');
+  assert.equal(await taskCall(session, 'task-2'), undefined);
+  assert.equal(await taskCall(session, 'workflow-1', 'workflow'), undefined);
+});
+
+test('an in-flight plan pin keeps the execution handoff gate closed', async t => {
+  let releasePin;
+  const pinGate = new Promise(resolve => { releasePin = resolve; });
+  let pinEntered;
+  const pinStarted = new Promise(resolve => { pinEntered = resolve; });
+  const session = makeSession(t, {
+    registry: fakeRegistry(PLAN_MODELS),
+    beforeModel: async (model) => {
+      if (model.id !== 'plan-pin') return;
+      pinEntered();
+      await pinGate;
+    },
+  });
+  writePlan(session.sandbox, 'lead-hephaestus', 'Execution lead: hephaestus\nExecution rationale: 이유');
+  writePinnedRoster(session.sandbox, 'prometheus', PLAN_PIN);
+  await session.start('resume');
+  await session.ui.editor.onSubmit('/ulw-execute lead-hephaestus');
+  assert.equal((await taskCall(session, 'task-before')).block, true);
+
+  const submitting = session.ui.editor.onSubmit('/skill:ulw-plan 새 계획');
+  let guard;
+  try {
+    await Promise.race([
+      pinStarted,
+      new Promise((_, reject) => {
+        guard = setTimeout(() => reject(new Error('pin application never started')), 5000);
+        guard.unref?.();
+      }),
+    ]);
+    assert.equal((await taskCall(session, 'task-hold')).block, true, 'the handoff must gate while the pin applies');
+    assert.equal(
+      session.ui.calls.hostSubmit.filter(({ text }) => text.startsWith('/skill:ulw-plan')).length,
+      0,
+      'nothing may forward before the verification boundary',
+    );
+  } finally {
+    clearTimeout(guard);
+    releasePin();
+  }
+  await submitting;
+
+  const forwarded = session.ui.calls.hostSubmit.filter(({ text }) => text.startsWith('/skill:ulw-plan'));
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].text, '/skill:ulw-plan 새 계획');
+  assert.equal(await taskCall(session, 'task-after'), undefined);
+  assert.equal(await taskCall(session, 'workflow-after', 'workflow'), undefined);
+});
+
+test('a failed or absent plan pin keeps the execution handoff gate closed', async t => {
+  const cases = [
+    ['absent', { registry: fakeRegistry(MODELS) }],
+    ['refused', {
+      registry: fakeRegistry(PLAN_MODELS),
+      pin: PLAN_PIN,
+      modelResult: model => model.id !== 'plan-pin',
+    }],
+  ];
+  for (const [label, options] of cases) {
+    const session = makeSession(t, { registry: options.registry, modelResult: options.modelResult });
+    writePlan(session.sandbox, 'lead-hephaestus', 'Execution lead: hephaestus\nExecution rationale: 이유');
+    if (options.pin) writePinnedRoster(session.sandbox, 'prometheus', options.pin);
+    await session.start('resume');
+    await session.ui.editor.onSubmit('/ulw-execute lead-hephaestus');
+    assert.equal((await taskCall(session, `${label}-before`)).block, true, `${label}: the handoff gates before`);
+
+    await session.ui.editor.onSubmit('/skill:ulw-plan 새 계획');
+
+    assert.equal(session.orchestration.current, 'hephaestus', `${label}: the role never moves`);
+    assert.equal(
+      session.ui.calls.hostSubmit.filter(({ text }) => text.startsWith('/skill:ulw-plan')).length,
+      0,
+      `${label}: nothing forwards`,
+    );
+    assert.equal(session.ui.editor.getText(), '/skill:ulw-plan 새 계획', `${label}: the text is restored`);
+    assert.equal((await taskCall(session, `${label}-task`)).block, true, `${label}: task stays gated`);
+    assert.equal((await taskCall(session, `${label}-workflow`, 'workflow')).block, true, `${label}: workflow stays gated`);
+  }
 });
 
 test('Hephaestus still receives its overlay and previews stay pure', async t => {
