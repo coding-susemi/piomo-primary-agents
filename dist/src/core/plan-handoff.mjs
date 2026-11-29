@@ -22,7 +22,7 @@ export function sha256Bytes(bytes) {
 }
 
 export function createPlanHandoff({
-  sessionId, path, text, sha256, role, provider, modelId, thinking,
+  sessionId, path, text, sha256, role, provider, modelId, thinking, members = [],
 }) {
   const body = normalizeText(text);
   return {
@@ -40,6 +40,7 @@ export function createPlanHandoff({
     reads: new Map(),
     covered: new Set(),
     admitted: new Set(),
+    members: members.map(member => createPlanHandoff({ sessionId, role, provider, modelId, thinking, ...member })),
   };
 }
 
@@ -67,19 +68,11 @@ export function beginRead(handoff, { toolCallId, input, samePath, isPlan }) {
     return 'other';
   }
   const range = rangeOf(input, handoff.lines.length);
-  let cleared = false;
-  for (let line = range.start; line <= range.end; line += 1) {
-    if (handoff.covered.has(line)) {
-      // Starting a re-read discards the earlier evidence for this plan.
-      handoff.covered.clear();
-      cleared = true;
-      break;
-    }
-  }
+  // A re-read of already covered lines is not new evidence by itself:
+  // completeRead compares the returned bytes and either keeps the coverage or
+  // fails with body-mismatch. Clearing coverage here would discard a verified
+  // handoff for a confirmation read of the same plan.
   handoff.reads.set(toolCallId, range);
-  if (cleared && (handoff.status === 'verified' || handoff.status === 'admitted')) {
-    handoff.status = 'awaiting-read';
-  }
   return 'read';
 }
 
@@ -135,8 +128,10 @@ export function completeRead(handoff, { toolCallId, text, details }) {
 /**
  * The first `task`/`workflow` delegation may start only with a completed,
  * matching read, no read in flight, the same plan bytes, and the live role
- * still being the one the router applied. A failure is final for this request:
- * the owner must send a new explicit execution.
+ * still being the one the router applied. A missing read is recoverable: it
+ * blocks this call but leaves the handoff open, so the same request can retry
+ * after a matching read completes. A mismatch, changed bytes, another plan or
+ * a role change is final for this request.
  * @returns {null | {block: true, reason: string}}
  */
 export function delegationVerdict(handoff, { live, fileSha, toolCallId }) {
@@ -149,9 +144,6 @@ export function delegationVerdict(handoff, { live, fileSha, toolCallId }) {
   if (handoff.status === 'failed') {
     return { block: true, reason: `plan handoff failed: ${handoff.reason ?? 'unknown'}` };
   }
-  if (handoff.reads.size > 0) return fail('read-in-flight');
-  if (handoff.covered.size !== handoff.lines.length) return fail('read-required');
-  if (handoff.status !== 'verified' && handoff.status !== 'admitted') return fail('read-required');
   if (fileSha !== handoff.sha256) return fail('plan-changed');
   if (!live || live.role !== handoff.role
     || live.provider !== handoff.provider
@@ -159,6 +151,10 @@ export function delegationVerdict(handoff, { live, fileSha, toolCallId }) {
     || (handoff.thinking !== null && live.thinking !== handoff.thinking)) {
     return fail('role-changed');
   }
+  // Missing read evidence blocks only this call. A valid read can recover it.
+  const documents = [handoff, ...handoff.members];
+  if (documents.some(document => document.reads.size > 0)) return { block: true, reason: 'read-in-flight' };
+  if (!fullyRead(handoff)) return { block: true, reason: 'read-required' };
   // Admission is not success: every start re-checks the file and the live role
   // until a result for an admitted call arrives.
   handoff.status = 'admitted';
@@ -166,9 +162,80 @@ export function delegationVerdict(handoff, { live, fileSha, toolCallId }) {
   return null;
 }
 
+function fullyRead(handoff) {
+  return [handoff, ...handoff.members].every(document => document.covered.size === document.lines.length
+    && (document.status === 'verified' || document.status === 'admitted'));
+}
+
+export const RECEIPT_LIMIT = 8;
+
+/** Session + normalized plan path + raw-byte hash: one verified read identity. */
+export function receiptKey({ sessionId, path, sha256 }) {
+  return `${sessionId}\u0000${path}\u0000${sha256}`;
+}
+
+function sameIdentity(candidate, handoff) {
+  return candidate.role === handoff.role
+    && candidate.provider === handoff.provider
+    && candidate.modelId === handoff.modelId
+    && candidate.thinking === handoff.thinking;
+}
+
+/**
+ * Record a fully read and verified handoff as this session's re-entry receipt.
+ * The caller supplies the timestamp, so this module stays clock-free.
+ * @returns {object|null} the stored receipt, or null when nothing was verified
+ */
+export function rememberReceipt(receipts, handoff, { at }) {
+  if (!handoff || !fullyRead(handoff)) return null;
+  const receipt = {
+    sessionId: handoff.sessionId,
+    path: handoff.path,
+    sha256: handoff.sha256,
+    role: handoff.role,
+    provider: handoff.provider,
+    modelId: handoff.modelId,
+    thinking: handoff.thinking,
+    verifiedAt: at ?? null,
+  };
+  const key = receiptKey(receipt);
+  // Re-insert so the newest receipt is last and the cap drops the oldest.
+  receipts.delete(key);
+  receipts.set(key, receipt);
+  while (receipts.size > RECEIPT_LIMIT) receipts.delete(receipts.keys().next().value);
+  return receipt;
+}
+
+/** @returns {object|null} the receipt for this handoff's bytes and live role */
+export function matchReceipt(receipts, handoff) {
+  if (!receipts || !handoff) return null;
+  const receipt = receipts.get(receiptKey(handoff));
+  if (!receipt || !sameIdentity(receipt, handoff)) return null;
+  return receipt;
+}
+
+/**
+ * Mark a new handoff verified from a receipt: the same session already read
+ * these exact bytes under this exact role, so no second read is required.
+ * @returns {boolean} whether the handoff was seeded
+ */
+export function seedVerifiedFromReceipt(handoff, receipt) {
+  if (!handoff || !receipt) return false;
+  if (receipt.sessionId !== handoff.sessionId
+    || receipt.path !== handoff.path
+    || receipt.sha256 !== handoff.sha256
+    || !sameIdentity(receipt, handoff)) return false;
+  for (const document of [handoff, ...handoff.members]) {
+    for (let line = 1; line <= document.lines.length; line += 1) document.covered.add(line);
+    document.status = 'verified';
+    document.reason = null;
+  }
+  return true;
+}
+
 export const HANDOFF_BLOCK_TEXT = {
-  'read-required': '선택한 계획을 먼저 끝까지 읽어야 첫 위임을 시작할 수 있어요. 계획을 읽은 뒤 새 /ulw-execute 요청을 보내세요.',
-  'read-in-flight': '계획 읽기가 끝나기 전에는 첫 위임을 시작할 수 없어요.',
+  'read-required': '선택한 계획을 끝까지 읽어야 첫 위임을 시작할 수 있어요. 다 읽은 뒤 같은 요청에서 다시 위임하세요.',
+  'read-in-flight': '계획 읽기가 진행 중이에요. 끝난 뒤 같은 요청에서 다시 위임하세요.',
   'body-mismatch': '읽은 계획 본문이 실행 시점의 계획과 달라요. 새 /ulw-execute 요청으로 다시 확인하세요.',
   'plan-changed': '실행 직전 확인한 계획 파일이 바뀌었어요. 새 /ulw-execute 요청이 필요해요.',
   'other-plan-read': '다른 계획 파일을 읽어 이 실행의 증거가 무효가 됐어요. 새 /ulw-execute 요청이 필요해요.',

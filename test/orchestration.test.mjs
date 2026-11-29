@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import {
   mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs';
@@ -17,6 +18,7 @@ import {
   createGateMirror, isUlwExecute, isUlwExecuteSkillPath,
 } from '../src/core/gate-mirror.mjs';
 import { defaultRoster, setAgentPin } from '../contract/schema.mjs';
+import { sha256Bytes } from '../src/core/plan-handoff.mjs';
 import extension from '../src/index.mjs';
 
 const LANE_CONFIG = {
@@ -573,7 +575,7 @@ test('a plan changed between the router read and the handoff is not executed', a
   assert.match(session.ui.calls.notify.at(-1).message, /바뀌어/);
 });
 
-test('the first delegation is blocked until the selected plan is read in full', async t => {
+test('a read-required block is recoverable after a matching read in the same request', async t => {
   const session = makeSession(t);
   const body = writePlan(session.sandbox, 'lead-hephaestus', 'Execution lead: hephaestus\nExecution rationale: 이유');
   await session.start('resume');
@@ -583,10 +585,9 @@ test('the first delegation is blocked until the selected plan is read in full', 
   assert.equal(blocked.block, true);
   assert.match(blocked.reason, /읽어야/);
 
-  // A failure is final for this request: reading now cannot revive it.
+  // The missing read did not latch the handoff: the retry after the read runs.
   await readPlan(session, planPath(session.sandbox, 'lead-hephaestus'), body);
-  const stillBlocked = await taskCall(session, 'task-2');
-  assert.equal(stillBlocked.block, true);
+  assert.equal(await taskCall(session, 'task-2'), undefined);
 });
 
 test('a matching full read allows the first task and workflow delegation', async t => {
@@ -616,6 +617,48 @@ test('the handoff record is discarded after the first delegation succeeds', asyn
 
   await readPlan(session, planPath(session.sandbox, 'other-plan'), 'anything', 'read-other');
   assert.equal(await taskCall(session, 'task-2'), undefined);
+});
+
+test('a phased plan waits for each member and rejects later member drift', async t => {
+  const session = makeSession(t);
+  const file = planPath(session.sandbox, 'bundle');
+  writePlan(session.sandbox, 'bundle', 'Execution lead: hephaestus\nExecution rationale: fixture');
+  const prefix = readFileSync(file, 'utf8').split('## Todos')[0];
+  writeFileSync(file, `${prefix}\n## Todos\n\n- [ ] 1. First\n  ${'a'.repeat(24000)}\n\n- [ ] 2. Second\n  ${'b'.repeat(24000)}\n`);
+  const splitter = process.env.PIOMO_PLAN_SIZE_GUARD;
+  if (splitter) {
+    execFileSync(process.execPath, [splitter, file, '--split']);
+  } else {
+    const root = prefix + '\n';
+    const names = ['bundle-phase1.md', 'bundle-phase2.md'];
+    const bodies = ['## Todos\n\n- [ ] 1. First\n', '- [ ] 2. Second\n'];
+    const files = names.map((name, i) => {
+      const other = names[1 - i];
+      const bytes = Buffer.from(`<!-- plan-bundle: bundle phase ${i + 1} of 2 -->\n# Phase\n> Files: [bundle.md](bundle.md) | [${other}](${other})\n<!-- /plan-bundle -->\n\n${bodies[i]}`);
+      writeFileSync(planPath(session.sandbox, name.slice(0, -3)), bytes);
+      return { path: name, bytes: bytes.length, sha256: sha256Bytes(bytes) };
+    });
+    writeFileSync(file, `${root}\n<!-- plan-phases:begin -->\n- [Phase 1 of 2](${names[0]})\n- [Phase 2 of 2](${names[1]})\n<!-- plan-phases:end -->\n`);
+    writeFileSync(file.replace(/\.md$/, '-phases.json'), JSON.stringify({ version: 1, root: 'bundle.md',
+      files, sourceSha256: sha256Bytes(Buffer.from(root + bodies.join(''))) }));
+  }
+  await session.start('resume');
+  const index = readFileSync(file, 'utf8');
+  writeFileSync(file, index.replace(/\r?\n/g, '\r\n'));
+  await session.ui.editor.onSubmit('/ulw-execute bund');
+  assert.equal(session.ui.calls.hostSubmit.length, 0, 'an unresealed Windows editor save cannot execute the index alone');
+  writeFileSync(file, index);
+  await session.ui.editor.onSubmit('/ulw-execute bund');
+  assert.equal(session.ui.calls.hostSubmit.at(-1).text, '/ulw-execute bundle');
+  await readPlan(session, file, readFileSync(file, 'utf8'), 'index');
+  const first = planPath(session.sandbox, 'bundle-phase1');
+  const second = planPath(session.sandbox, 'bundle-phase2');
+  await readPlan(session, first, readFileSync(first, 'utf8'), 'p1');
+  assert.match((await taskCall(session, 'before-last')).reason, /\(read-required\)$/);
+  await readPlan(session, second, readFileSync(second, 'utf8'), 'p2');
+  assert.equal(await taskCall(session, 'all-read'), undefined);
+  writeFileSync(second, `${readFileSync(second, 'utf8')}\nchanged\n`);
+  assert.match((await taskCall(session, 'after-change')).reason, /\(plan-changed\)$/);
 });
 
 test('a failed delegation keeps the check active for the retry', async t => {
@@ -760,7 +803,7 @@ test('a quoted option value with spaces is preserved', async t => {
   assert.equal(session.ui.calls.hostSubmit.at(-1).text, '/ulw-execute --worktree "C:/tmp/a b" lead-hephaestus --light');
 });
 
-test('a failed re-read cannot restore coverage for a later delegation', async t => {
+test('a failed re-read keeps the verified coverage for a later delegation', async t => {
   const session = makeSession(t);
   const body = writePlan(session.sandbox, 'lead-hephaestus', 'Execution lead: hephaestus\nExecution rationale: 이유');
   const path = planPath(session.sandbox, 'lead-hephaestus');
@@ -779,9 +822,7 @@ test('a failed re-read cannot restore coverage for a later delegation', async t 
     type: 'tool_result', toolName: 'task', toolCallId: 'task-1', input: {}, content: [], isError: true,
   });
 
-  const blocked = await taskCall(session, 'task-2');
-  assert.equal(blocked.block, true);
-  assert.match(blocked.reason, /읽어야/);
+  assert.equal(await taskCall(session, 'task-2'), undefined);
 });
 
 test('an apostrophe in a Windows path is not treated as a quote', async t => {
@@ -846,7 +887,19 @@ test('a read still in flight blocks a delegation in the same response batch', as
   });
   const blocked = await taskCall(session);
   assert.equal(blocked.block, true);
-  assert.match(blocked.reason, /읽기가 끝나기 전/);
+  assert.match(blocked.reason, /\(read-in-flight\)$/);
+
+  // The in-flight block is recoverable once the matching read returns.
+  const body = readFileSync(planPath(session.sandbox, 'lead-hephaestus'), 'utf8');
+  await session.fire('tool_result', {
+    type: 'tool_result',
+    toolName: 'read',
+    toolCallId: 'read-1',
+    input: { path: planPath(session.sandbox, 'lead-hephaestus') },
+    content: [{ type: 'text', text: body }],
+    isError: false,
+  });
+  assert.equal(await taskCall(session, 'task-2'), undefined);
 });
 
 test('a role change after the read blocks the delegation', async t => {
@@ -871,6 +924,69 @@ test('a plan changed after the read blocks the delegation', async t => {
 
   writeFileSync(planPath(session.sandbox, 'lead-hephaestus'), `${body}\nchanged\n`, 'utf8');
   const blocked = await taskCall(session);
+  assert.equal(blocked.block, true);
+  assert.match(blocked.reason, /바뀌었어요/);
+});
+
+test('a second read of one covered line does not re-block the next task', async t => {
+  const session = makeSession(t);
+  const body = writePlan(session.sandbox, 'lead-hephaestus', 'Execution lead: hephaestus\nExecution rationale: 이유');
+  const path = planPath(session.sandbox, 'lead-hephaestus');
+  const lines = body.split('\n');
+  await session.start('resume');
+  await session.ui.editor.onSubmit('/ulw-execute lead-hephaestus');
+  await readPlan(session, path, body);
+
+  await readPlan(session, path, lines[1], 'read-2', { path, offset: 2, limit: 1 });
+  assert.equal(await taskCall(session, 'task-1'), undefined);
+});
+
+test('a new execution on the same unchanged plan needs no second read', async t => {
+  const session = makeSession(t);
+  const body = writePlan(session.sandbox, 'lead-hephaestus', 'Execution lead: hephaestus\nExecution rationale: 이유');
+  const path = planPath(session.sandbox, 'lead-hephaestus');
+  await session.start('resume');
+  await session.ui.editor.onSubmit('/ulw-execute lead-hephaestus');
+  await readPlan(session, path, body);
+  assert.equal(await taskCall(session, 'task-1'), undefined);
+  await session.fire('tool_result', {
+    type: 'tool_result', toolName: 'task', toolCallId: 'task-1', input: {}, content: [], isError: false,
+  });
+
+  await session.ui.editor.onSubmit('/ulw-execute lead-hephaestus');
+  assert.equal(await taskCall(session, 'task-2'), undefined);
+});
+
+test('a re-entry after the plan changed on disk requires a new read', async t => {
+  const session = makeSession(t);
+  const body = writePlan(session.sandbox, 'lead-hephaestus', 'Execution lead: hephaestus\nExecution rationale: 이유');
+  const path = planPath(session.sandbox, 'lead-hephaestus');
+  await session.start('resume');
+  await session.ui.editor.onSubmit('/ulw-execute lead-hephaestus');
+  await readPlan(session, path, body);
+
+  writeFileSync(path, `${body}\nchanged\n`, 'utf8');
+  await session.ui.editor.onSubmit('/ulw-execute lead-hephaestus');
+  const blocked = await taskCall(session, 'task-2');
+  assert.equal(blocked.block, true);
+  assert.match(blocked.reason, /읽어야/);
+});
+
+test('a receipt-seeded re-entry still blocks when the plan changes before the first task', async t => {
+  const session = makeSession(t);
+  const body = writePlan(session.sandbox, 'lead-hephaestus', 'Execution lead: hephaestus\nExecution rationale: 이유');
+  const path = planPath(session.sandbox, 'lead-hephaestus');
+  await session.start('resume');
+  await session.ui.editor.onSubmit('/ulw-execute lead-hephaestus');
+  await readPlan(session, path, body);
+  assert.equal(await taskCall(session, 'task-1'), undefined);
+  await session.fire('tool_result', {
+    type: 'tool_result', toolName: 'task', toolCallId: 'task-1', input: {}, content: [], isError: false,
+  });
+
+  await session.ui.editor.onSubmit('/ulw-execute lead-hephaestus');
+  writeFileSync(path, `${body}\nchanged\n`, 'utf8');
+  const blocked = await taskCall(session, 'task-2');
   assert.equal(blocked.block, true);
   assert.match(blocked.reason, /바뀌었어요/);
 });

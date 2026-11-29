@@ -29,9 +29,10 @@ import {
   createGateMirror, INTERACTIVE_SOURCE, isUlwExecute, isUlwExecuteSkillPath,
 } from './gate-mirror.mjs';
 import { resolveExecutionLead, selectExecutionPlan } from './execution-plan.mjs';
+import { hasPhaseMap, readPlanBundle } from './plan-bundle.mjs';
 import {
   beginRead, completeRead, createPlanHandoff, delegationVerdict, handoffBlockReason,
-  normalizeText, sha256Bytes,
+  matchReceipt, normalizeText, rememberReceipt, seedVerifiedFromReceipt, sha256Bytes,
 } from './plan-handoff.mjs';
 import { realpathNearestAncestor, verdict } from './policy.mjs';
 import { applyOverlay } from './prompt.mjs';
@@ -208,6 +209,8 @@ export function createOrchestrator(pi, options = {}) {
   let submitLock = false;
   const forwardedSubmits = new Set();
   let pendingHandoff = null;
+  // Session-scoped re-entry receipts: session + plan path + raw bytes.
+  const planReceipts = new Map();
   let cursor = initialCursor('sisyphus');
   let sessionId = DEFAULT_SESSION_ID;
   let adapterPresent = false;
@@ -726,11 +729,14 @@ export function createOrchestrator(pi, options = {}) {
   }
 
   const slashed = (value) => String(value ?? '').replace(/\\/g, '/').toLowerCase();
+  const phaseFile = (name, text) => /-phase[1-9]\d*\.md$/.test(name) && text.startsWith('<!-- plan-bundle: ');
 
   function planSlugs(cwd) {
     try {
       return readdirSync(join(cwd, '.omo', 'plans'), { withFileTypes: true })
         .filter(entry => entry.isFile() && entry.name.endsWith('.md'))
+        .filter(entry => !/-phase[1-9]\d*\.md$/.test(entry.name)
+          || !phaseFile(entry.name, readFileSync(join(cwd, '.omo', 'plans', entry.name), 'utf8')))
         .map(entry => entry.name.slice(0, -3))
         .sort();
     } catch {
@@ -832,19 +838,27 @@ export function createOrchestrator(pi, options = {}) {
   function planPath(cwd, slug) {
     const raw = join(cwd, '.omo', 'plans', `${slug}.md`);
     const normalized = realpathNearestAncestor(raw) ?? resolvePath(raw);
-    let bytes;
     try {
-      bytes = readFileSync(raw);
+      return readExecutionPlan(raw, normalized);
     } catch {
       return null;
     }
+  }
+
+  function readExecutionPlan(raw, path) {
+    const bytes = readFileSync(raw);
     const text = normalizeText(bytes.toString('utf8'));
-    return { raw, path: normalized, text, sha256: sha256Bytes(bytes) };
+    if (phaseFile(basename(raw), text)) return null;
+    if (!hasPhaseMap(raw, text)) return { path, text, sha256: sha256Bytes(bytes) };
+    const bundle = readPlanBundle(raw);
+    return { path, text, sha256: bundle.sha256, members: bundle.files.map(file => ({
+      path: file.path, text: file.content.toString('utf8'), sha256: file.sha256,
+    })) };
   }
 
   function planTextAt(path) {
     try {
-      return sha256Bytes(readFileSync(path));
+      return readExecutionPlan(path, path)?.sha256 ?? null;
     } catch {
       return null;
     }
@@ -877,13 +891,13 @@ export function createOrchestrator(pi, options = {}) {
     // The host resolves a relative read against the session cwd, not this
     // process's cwd; use the same base so a relative plan read still matches.
     const absolute = isAbsolute(path) ? path : resolvePath(cwd, path);
-    const samePath = slashed(realpathNearestAncestor(absolute) ?? absolute)
-      === slashed(pendingHandoff.path);
-    const planRead = !samePath && isPlanPath(absolute, cwd);
-    const action = beginRead(pendingHandoff, {
+    const readPath = slashed(realpathNearestAncestor(absolute) ?? absolute);
+    const document = [pendingHandoff, ...pendingHandoff.members].find(item => slashed(item.path) === readPath);
+    const planRead = !document && isPlanPath(absolute, cwd);
+    const action = beginRead(document ?? pendingHandoff, {
       toolCallId: event?.toolCallId,
       input,
-      samePath,
+      samePath: Boolean(document),
       isPlan: planRead,
     });
     if (action === 'other' && planRead) {
@@ -892,20 +906,33 @@ export function createOrchestrator(pi, options = {}) {
   }
 
   function observeHandoffReadResult(event, ctx) {
-    if (!pendingHandoff || !pendingHandoff.reads.has(event?.toolCallId)) return;
+    const document = handoffReadDocument(event?.toolCallId);
+    if (!document) return;
     const parts = Array.isArray(event?.content) ? event.content : [];
     const text = parts
       .filter(part => part && part.type === 'text' && part.audience !== 'model')
       .map(part => part.text ?? '')
       .join('\n');
-    const result = completeRead(pendingHandoff, {
+    const result = completeRead(document, {
       toolCallId: event?.toolCallId,
       text,
       details: event?.details,
     });
     if (!result.ok && result.reason === 'body-mismatch') {
+      pendingHandoff.status = 'failed';
+      pendingHandoff.reason = result.reason;
       notify(ctx, handoffBlockReason('body-mismatch'), 'warning');
     }
+    if (result.verified && current === pendingHandoff.role && liveMatches(pendingHandoff.provider, pendingHandoff.modelId)
+      && (pendingHandoff.thinking === null || pendingHandoff.thinking === ctx?.thinkingLevel)) {
+      // The same bytes are now proven read under this live role: a later
+      // execution of this unchanged plan can skip the read.
+      rememberReceipt(planReceipts, pendingHandoff, { at: new Date().toISOString() });
+    }
+  }
+
+  function handoffReadDocument(toolCallId) {
+    return pendingHandoff && [pendingHandoff, ...pendingHandoff.members].find(item => item.reads.has(toolCallId));
   }
 
   function handoffDelegationBlock(event, ctx) {
@@ -922,7 +949,11 @@ export function createOrchestrator(pi, options = {}) {
       toolCallId: event?.toolCallId,
     });
     if (!block) return null;
-    const reason = handoffBlockReason(pendingHandoff.reason ?? 'read-required');
+    // Terminal failures keep their stored reason; recoverable gate states
+    // report the verdict's own reason without latching the handoff.
+    const reason = handoffBlockReason(
+      pendingHandoff.status === 'failed' ? (pendingHandoff.reason ?? 'read-required') : block.reason,
+    );
     notify(ctx, reason, 'warning');
     return { block: true, reason };
   }
@@ -1090,16 +1121,21 @@ export function createOrchestrator(pi, options = {}) {
         editor?.setText?.(original);
         return;
       }
-      pendingHandoff = createPlanHandoff({
+      const handoff = createPlanHandoff({
         sessionId: sessionKey(),
         path: final.path,
         text: final.text,
         sha256: final.sha256,
+        members: final.members,
         role: lead.lead,
         provider: resolved.provider,
         modelId: resolved.modelId,
         thinking: typeof resolved.thinking === 'string' ? resolved.thinking : ctx.thinkingLevel,
       });
+      // A re-entry on bytes this session already read in full under the same
+      // live role starts verified: no second read of the unchanged plan.
+      seedVerifiedFromReceipt(handoff, matchReceipt(planReceipts, handoff));
+      pendingHandoff = handoff;
       const forwarded = parsed.tokens.slice();
       if (parsed.nameIndex === -1) forwarded.unshift(slug);
       else forwarded[parsed.nameIndex] = slug;
@@ -1239,7 +1275,7 @@ export function createOrchestrator(pi, options = {}) {
     if (!active) return;
     ctxRef = ctx;
     if (event?.isError) {
-      if (pendingHandoff && event?.toolName === 'read') pendingHandoff.reads.delete(event.toolCallId);
+      if (event?.toolName === 'read') handoffReadDocument(event.toolCallId)?.reads.delete(event.toolCallId);
       if (pendingHandoff && (event?.toolName === 'task' || event?.toolName === 'workflow')
         && pendingHandoff.admitted.has(event.toolCallId)) {
         // A failed delegation does not discard the check: the retry must pass
@@ -1269,6 +1305,7 @@ export function createOrchestrator(pi, options = {}) {
     reconcileMemoryNow();
     mirror.forget(sessionKey());
     pendingHandoff = null;
+    planReceipts.clear();
     submitLock = false;
     active = false;
   }
