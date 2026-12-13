@@ -170,7 +170,8 @@ function makeSession(t, options = {}) {
     thinkingLevel: 'off',
     modelRegistry: registry,
     sessionManager: {
-      getBranch: () => branch,
+      getBranch: options.getBranch ? () => options.getBranch(branch) : () => branch,
+      ...(options.getBranchStructure ? { getBranchStructure: () => options.getBranchStructure(branch) } : {}),
       getSessionId: () => options.sessionId ?? 'session-1',
     },
     ui: uiCtl.ui,
@@ -1278,4 +1279,144 @@ test('the gate mirror records interactive execute only and forgets on shutdown',
   assert.deepEqual(mirror.snapshot('s'), { execute: 1 });
   mirror.forget('s');
   assert.deepEqual(mirror.snapshot('s'), { execute: 0 });
+});
+
+test('async getBranch Promise preserves Hephaestus across reload and resume and applies its overlay', async t => {
+  for (const reason of ['reload', 'resume']) {
+    const session = makeSession(t, {
+      branch: resumedBranch('hephaestus'),
+      getBranch: async branch => {
+        await Promise.resolve();
+        return branch;
+      },
+    });
+    await session.start(reason);
+
+    assert.equal(session.orchestration.current, 'hephaestus', `${reason} must keep hephaestus`);
+    assert.equal(session.ui.calls.status.at(-1), 'Hephaestus');
+    assert.equal(session.ui.calls.title.at(-1), 'PiOMO · Hephaestus');
+
+    const preview = session.fire('before_agent_start', {
+      type: 'before_agent_start', systemPrompt: 'BASE', preview: true,
+    });
+    assert.equal(typeof preview?.then, 'undefined', 'preview before_agent_start must remain synchronous');
+    assert.match(preview.systemPrompt, /piomo-primary-agent:begin id=hephaestus/);
+
+    const prompt = await session.fire('before_agent_start', {
+      type: 'before_agent_start', systemPrompt: 'BASE', preview: false,
+    });
+    assert.match(prompt.systemPrompt, /^BASE/);
+    assert.match(prompt.systemPrompt, /piomo-primary-agent:begin id=hephaestus/);
+  }
+});
+
+test('async getBranch supports completePending, doSwitch own thinking exclusion, and serialized reconcileMemoryNow', async t => {
+  let resolveGate;
+  let branchCalls = 0;
+  const session = makeSession(t, {
+    branch: resumedBranch('sisyphus'),
+    holdModel: true,
+    getBranch: async branch => {
+      branchCalls += 1;
+      if (resolveGate) await resolveGate;
+      else await Promise.resolve();
+      return branch;
+    },
+  });
+  await session.start('resume');
+
+  const switched = await session.orchestration.switchTo('hephaestus');
+  assert.equal(switched.switched, true);
+  assert.equal(switched.pending, true);
+  assert.equal(session.orchestration.snapshot().pending, true);
+
+  // Commit the held model switch and verify completePending() resolves it under async getBranch().
+  session.ctx.model = { provider: 'gpt', id: 'gpt-lane-geeky' };
+  session.branch.push({
+    type: 'model_change', id: 'held-commit', source: 'extension', provider: 'gpt', modelId: 'gpt-lane-geeky',
+  });
+  await session.fire('input', { type: 'input', text: 'after-held', source: 'interactive' });
+  assert.equal(session.orchestration.snapshot().pending, false);
+
+  // Simulate an owner model pick while an async reconciliation is delayed so overlapping
+  // input + before_agent_start serialize cleanly without losing rosterRev or duplicating writes.
+  let releaseBranch;
+  resolveGate = new Promise(r => { releaseBranch = r; });
+  const pSelect = session.fire('model_select', { source: 'command' });
+  session.branch.push({
+    type: 'model_change', id: 'owner-gpt-heavy', source: 'command', provider: 'gpt', modelId: 'gpt-lane-heavy',
+  });
+
+  const pInput = session.fire('input', { type: 'input', text: 'reconcile-1', source: 'interactive' });
+  const pBefore = session.fire('before_agent_start', {
+    type: 'before_agent_start', systemPrompt: 'BASE', preview: false,
+  });
+
+  resolveGate = null;
+  releaseBranch();
+  await pSelect;
+  await pInput;
+  const prompt = await pBefore;
+
+  assert.match(prompt.systemPrompt, /piomo-primary-agent:begin id=hephaestus/);
+  const memoryFile = join(session.sandbox.agentDir, 'primary-agents', 'memory', 'hephaestus.json');
+  const saved = JSON.parse(readFileSync(memoryFile, 'utf8'));
+  assert.equal(saved.model.provider, 'gpt');
+  assert.equal(saved.model.modelId, 'gpt-lane-heavy');
+  assert.equal(saved.rosterRev, 0);
+  // Switching to hephaestus must not have recorded sisyphus memory for switch-owned entries.
+  let sisyphusExists = true;
+  try {
+    readFileSync(join(session.sandbox.agentDir, 'primary-agents', 'memory', 'sisyphus.json'), 'utf8');
+  } catch {
+    sisyphusExists = false;
+  }
+  assert.equal(sisyphusExists, false);
+  assert.ok(branchCalls >= 3);
+});
+
+test('async getBranch flushes pending thinking memory during session_shutdown before deactivation', async t => {
+  let pendingResolve;
+  const session = makeSession(t, {
+    branch: resumedBranch('hephaestus'),
+    getBranch: async branch => {
+      if (pendingResolve) {
+        const p = pendingResolve;
+        pendingResolve = null;
+        await p;
+      } else {
+        await Promise.resolve();
+      }
+      return branch;
+    },
+    getBranchStructure: branch => branch.map(entry => ({ id: entry.id, type: entry.type })),
+  });
+  await session.start('reload');
+
+  // Seed initial hephaestus memory with a model via owner selection + input.
+  await session.fire('model_select', { source: 'command' });
+  session.branch.push({
+    type: 'model_change', id: 'm1', source: 'command', provider: 'gpt', modelId: 'gpt-lane-geeky',
+  });
+  await session.fire('input', { type: 'input', text: 'seed', source: 'interactive' });
+
+  // Simulate Shift+Tab thinking change followed immediately by session_shutdown
+  // while getBranch() resolves asynchronously after a microtask barrier.
+  let releaseShutdown;
+  pendingResolve = new Promise(r => { releaseShutdown = r; });
+  session.branch.push({
+    type: 'thinking_level_change',
+    id: 'think-owner-1',
+    thinkingLevel: 'high',
+    thinkingSelection: { level: 'high', source: 'explicit' },
+  });
+  const shutdownPromise = session.fire('session_shutdown');
+  assert.equal(session.orchestration.active, true, 'must remain active until async flush completes');
+  releaseShutdown();
+  await shutdownPromise;
+
+  assert.equal(session.orchestration.active, false);
+  const memoryFile = join(session.sandbox.agentDir, 'primary-agents', 'memory', 'hephaestus.json');
+  const saved = JSON.parse(readFileSync(memoryFile, 'utf8'));
+  assert.equal(saved.thinking, 'high');
 });

@@ -219,11 +219,27 @@ export function createOrchestrator(pi, options = {}) {
   let pendingModel = null;
   let switching = 0;
   let chain = Promise.resolve();
+  let reconcileQueue = Promise.resolve();
+  let reconcileDepth = 0;
+  let sessionEpoch = 0;
   const nonGptNotices = new Set();
   const ownEntryIds = new Set();
   const pendingThinking = new Map();
   const pendingUpdates = [];
   const warningKeys = new Set();
+
+  function isThenable(value) {
+    return value !== null && (typeof value === 'object' || typeof value === 'function')
+      && typeof value.then === 'function';
+  }
+
+  function withResult(value, fn) {
+    return isThenable(value) ? value.then(fn) : fn(value);
+  }
+
+  function normalizeBranch(branch) {
+    return Array.isArray(branch) ? branch : [];
+  }
 
   function notify(ctx, message, type = 'info') {
     const target = ctx ?? ctxRef;
@@ -240,9 +256,21 @@ export function createOrchestrator(pi, options = {}) {
     return sessionId;
   }
 
+  function getBranchRaw() {
+    return ctxRef?.sessionManager?.getBranch?.();
+  }
+
   function getBranch() {
-    const branch = ctxRef?.sessionManager?.getBranch?.();
-    return Array.isArray(branch) ? branch : [];
+    const branch = getBranchRaw();
+    if (isThenable(branch)) return Promise.resolve(branch).then(normalizeBranch);
+    return normalizeBranch(branch);
+  }
+
+  function getSyncBranchLength() {
+    const branch = getBranchRaw();
+    if (Array.isArray(branch)) return branch.length;
+    const structured = ctxRef?.sessionManager?.getBranchStructure?.();
+    return Array.isArray(structured) ? structured.length : null;
   }
 
   function liveIdle(ctx) {
@@ -433,9 +461,7 @@ export function createOrchestrator(pi, options = {}) {
     }
   }
 
-  function reconcileMemoryNow() {
-    if (!active || !roster) return;
-    const branch = getBranch();
+  function applyReconcile(branch) {
     const result = reconcileMemory(branch, cursor);
     cursor = result.cursor;
     for (const update of result.updates) {
@@ -451,13 +477,58 @@ export function createOrchestrator(pi, options = {}) {
     }
   }
 
+  function reconcileMemoryNow() {
+    if (!active || !roster) return undefined;
+    const epoch = sessionEpoch;
+    if (reconcileDepth === 0) {
+      const branch = getBranch();
+      if (!isThenable(branch)) {
+        applyReconcile(branch);
+        return undefined;
+      }
+      reconcileDepth += 1;
+      const run = reconcileQueue.then(async () => {
+        const resolved = await branch;
+        if (epoch !== sessionEpoch || !active || !roster) return;
+        applyReconcile(resolved);
+      });
+      reconcileQueue = run.finally(() => { reconcileDepth -= 1; }).catch(() => undefined);
+      return run;
+    }
+    reconcileDepth += 1;
+    const run = reconcileQueue.then(async () => {
+      if (epoch !== sessionEpoch || !active || !roster) return;
+      const resolved = await getBranch();
+      if (epoch !== sessionEpoch || !active || !roster) return;
+      applyReconcile(resolved);
+    });
+    reconcileQueue = run.finally(() => { reconcileDepth -= 1; }).catch(() => undefined);
+    return run;
+  }
+
   function stageSelection(kind) {
     // Capture the board revision before the host commits this selection. A
     // later board edit must invalidate it even if reconciliation happens later.
     const read = readRoster(agentDir);
     roster = read.roster;
     fileWarning(read.warning, rosterPath(agentDir));
-    pendingUpdates.push({ agentId: current, kind, rosterRev: rosterRev(current), fromIndex: getBranch().length });
+    const syncLength = getSyncBranchLength();
+    if (syncLength !== null) {
+      pendingUpdates.push({ agentId: current, kind, rosterRev: rosterRev(current), fromIndex: syncLength });
+      return undefined;
+    }
+    if (kind === 'thinking') {
+      // Shift+Tab appends synchronously right after onThinkingIntent returns.
+      pendingUpdates.push({ agentId: current, kind, rosterRev: rosterRev(current), fromIndex: cursor.index });
+      return undefined;
+    }
+    const capturedAgent = current;
+    const capturedRev = rosterRev(capturedAgent);
+    const epoch = sessionEpoch;
+    return Promise.resolve(getBranch()).then((branch) => {
+      if (epoch !== sessionEpoch) return;
+      pendingUpdates.push({ agentId: capturedAgent, kind, rosterRev: capturedRev, fromIndex: branch.length });
+    });
   }
 
   function refreshContext() {
@@ -489,21 +560,25 @@ export function createOrchestrator(pi, options = {}) {
 
   function completePending() {
     if (pendingModel === null) return false;
-    const branch = getBranch();
-    let committed = false;
-    for (let index = pendingModel.fromIndex; index < branch.length; index += 1) {
-      const entry = branch[index];
-      if (entry?.type === 'model_change'
-        && entry.provider === pendingModel.provider
-        && entry.modelId === pendingModel.modelId) {
-        committed = true;
-        break;
+    const target = pendingModel;
+    const epoch = sessionEpoch;
+    return withResult(getBranch(), (branch) => {
+      if (epoch !== sessionEpoch || pendingModel !== target || pendingModel === null) return false;
+      let committed = false;
+      for (let index = target.fromIndex; index < branch.length; index += 1) {
+        const entry = branch[index];
+        if (entry?.type === 'model_change'
+          && entry.provider === target.provider
+          && entry.modelId === target.modelId) {
+          committed = true;
+          break;
+        }
       }
-    }
-    if (!committed && !liveMatches(pendingModel.provider, pendingModel.modelId)) return false;
-    pendingModel = null;
-    refresh();
-    return true;
+      if (!committed && !liveMatches(target.provider, target.modelId)) return false;
+      pendingModel = null;
+      refresh();
+      return true;
+    });
   }
 
   function detectAdapter(ctx) {
@@ -530,11 +605,17 @@ export function createOrchestrator(pi, options = {}) {
    * its entry is indistinguishable from the owner's Shift+Tab after the fact.
    * Mark the entries this extension created and never learn them as memory.
    */
-  function setSessionThinking(level) {
+  async function setSessionThinking(level) {
     if (typeof level !== 'string' || level.length === 0) return;
-    const before = getBranch().length;
+    const syncBefore = getSyncBranchLength();
+    const before = syncBefore !== null ? syncBefore : (await getBranch()).length;
     pi.setSessionThinkingLevel(level);
-    const branch = getBranch();
+    const rawAfter = getBranchRaw();
+    const branch = Array.isArray(rawAfter)
+      ? rawAfter
+      : (Array.isArray(ctxRef?.sessionManager?.getBranchStructure?.())
+        ? ctxRef.sessionManager.getBranchStructure()
+        : await getBranch());
     for (let index = before; index < branch.length; index += 1) {
       const entry = branch[index];
       if (entry?.type === 'thinking_level_change' && typeof entry.id === 'string') {
@@ -560,7 +641,7 @@ export function createOrchestrator(pi, options = {}) {
       notify(ctx, `모델을 바꾸지 못했어요: ${resolved.provider}/${resolved.modelId}`, 'warning');
       return false;
     }
-    if (typeof resolved.thinking === 'string') setSessionThinking(resolved.thinking);
+    if (typeof resolved.thinking === 'string') await setSessionThinking(resolved.thinking);
     return true;
   }
 
@@ -569,9 +650,9 @@ export function createOrchestrator(pi, options = {}) {
   }
 
   async function doSwitch(targetId, switchOptions = {}) {
-    completePending();
+    await completePending();
     refreshContext();
-    reconcileMemoryNow();
+    await reconcileMemoryNow();
 
     const pinOnly = switchOptions.pinOnly === true;
     let destination = targetId;
@@ -656,12 +737,15 @@ export function createOrchestrator(pi, options = {}) {
       ? { provider: resolved.provider, modelId: resolved.modelId, fromIndex: 0 }
       : null;
 
-    if (typeof resolved.thinking === 'string') setSessionThinking(resolved.thinking);
+    if (typeof resolved.thinking === 'string') await setSessionThinking(resolved.thinking);
 
     appendIdentity(pi, destination);
     current = destination;
 
-    if (held) pendingModel.fromIndex = getBranch().length;
+    if (held) {
+      const syncLength = getSyncBranchLength();
+      pendingModel.fromIndex = syncLength !== null ? syncLength : (await getBranch()).length;
+    }
     refresh();
     return { switched: true, agentId: destination, pending: held, modelApplied: true, resolved };
   }
@@ -715,8 +799,8 @@ export function createOrchestrator(pi, options = {}) {
         void switchTo(target, { source: 'tab' }).catch(() => undefined);
       },
       onThinkingIntent: () => {
-        completePending();
-        reconcileMemoryNow();
+        void completePending();
+        void reconcileMemoryNow();
         stageSelection('thinking');
       },
       EditorBase: SubmitBase,
@@ -970,14 +1054,24 @@ export function createOrchestrator(pi, options = {}) {
     }
   }
 
-  async function handleSubmit(editor, hostSubmit, text, details, ctx) {
+  function handleSubmit(editor, hostSubmit, text, details, ctx) {
     if (!active) {
       hostSubmit?.(text, details);
-      return;
+      return undefined;
+    }
+    if (forwardedSubmits.has(text) && (isPlanRequestText(text) || (submitLock && isUlwExecute(text)))) {
+      forwardedSubmits.delete(text);
+      hostSubmit?.(text, details);
+      return undefined;
     }
     ctxRef = ctx;
-    completePending();
-    reconcileMemoryNow();
+    return withResult(
+      completePending(),
+      () => withResult(reconcileMemoryNow(), () => runSubmit(editor, hostSubmit, text, details, ctx)),
+    );
+  }
+
+  async function runSubmit(editor, hostSubmit, text, details, ctx) {
 
     if (isPlanRequestText(text)) {
       // The host's own submit echo re-enters here: deliver that exact text and
@@ -1156,6 +1250,8 @@ export function createOrchestrator(pi, options = {}) {
     active = isPrimaryMain({ sessionKind: pi.sessionKind, mode: ctx?.mode, hasUI: ctx?.hasUI });
     if (!active) return;
 
+    sessionEpoch += 1;
+    const epoch = sessionEpoch;
     agentDir = typeof ctx.agentDir === 'string' ? ctx.agentDir : null;
     homeDir = agentDir ? dirname(agentDir) : null;
     sessionId = ctx.sessionManager?.getSessionId?.() ?? DEFAULT_SESSION_ID;
@@ -1170,7 +1266,8 @@ export function createOrchestrator(pi, options = {}) {
     laneOverrides = lanes.overrides;
     fileWarning(lanes.warning, join(homeDir ?? '', 'omo.jsonc'));
 
-    const branch = getBranch();
+    const branch = await getBranch();
+    if (epoch !== sessionEpoch || !active) return;
     const reason = event?.reason;
     current = reason === 'new' ? 'sisyphus' : restoreAgentId(branch);
     if (current === 'atlas') {
@@ -1202,6 +1299,7 @@ export function createOrchestrator(pi, options = {}) {
         if (mainModel || roster.agents[current].pin || memories[current]) await applySessionModel(resolved, ctx);
       }
     }
+    if (epoch !== sessionEpoch || !active) return;
 
     if (ctx.mode === 'tui') {
       try {
@@ -1213,7 +1311,7 @@ export function createOrchestrator(pi, options = {}) {
   }
 
   function onInput(event, ctx) {
-    if (!active) return;
+    if (!active) return undefined;
     ctxRef = ctx;
     if (event?.source === INTERACTIVE_SOURCE) {
       const observed = mirror.observeInput(sessionKey(), event.text, event.source);
@@ -1224,32 +1322,34 @@ export function createOrchestrator(pi, options = {}) {
         }
       }
     }
-    completePending();
-    reconcileMemoryNow();
+    return withResult(completePending(), () => reconcileMemoryNow());
   }
 
   function onModelSelect(event) {
-    if (!active) return;
+    if (!active) return undefined;
     // Staged only: reconciliation at input/Tab/before_agent_start/shutdown
     // decides what the owner actually taught.
-    completePending();
-    if (event?.source === 'extension' || event?.source === 'rpc') return;
-    stageSelection('model');
+    return withResult(completePending(), () => {
+      if (event?.source === 'extension' || event?.source === 'rpc') return undefined;
+      return stageSelection('model');
+    });
   }
 
   function onBeforeAgentStart(event, ctx) {
     if (!active) return undefined;
+    const overlayResult = () => {
+      // Sisyphus is the host's own agent today. Returning a systemPrompt - even
+      // the untouched base - marks it modified and drops the host's MCP
+      // post-processing. Only Hephaestus keeps an overlay; Prometheus keeps its
+      // name and model preset but no prompt of its own.
+      if (current === 'sisyphus' || !overlays[current]) return undefined;
+      return { systemPrompt: applyOverlay(event?.systemPrompt ?? '', current, overlays) };
+    };
     if (!event?.preview) {
       ctxRef = ctx;
-      completePending();
-      reconcileMemoryNow();
+      return withResult(completePending(), () => withResult(reconcileMemoryNow(), overlayResult));
     }
-    // Sisyphus is the host's own agent today. Returning a systemPrompt - even
-    // the untouched base - marks it modified and drops the host's MCP
-    // post-processing. Only Hephaestus keeps an overlay; Prometheus keeps its
-    // name and model preset but no prompt of its own.
-    if (current === 'sisyphus' || !overlays[current]) return undefined;
-    return { systemPrompt: applyOverlay(event?.systemPrompt ?? '', current, overlays) };
+    return overlayResult();
   }
 
   function onToolCall(event, ctx) {
@@ -1300,14 +1400,16 @@ export function createOrchestrator(pi, options = {}) {
   }
 
   function onSessionShutdown() {
-    if (!active) return;
-    completePending();
-    reconcileMemoryNow();
-    mirror.forget(sessionKey());
-    pendingHandoff = null;
-    planReceipts.clear();
-    submitLock = false;
-    active = false;
+    if (!active) return undefined;
+    const finish = () => {
+      mirror.forget(sessionKey());
+      pendingHandoff = null;
+      planReceipts.clear();
+      submitLock = false;
+      sessionEpoch += 1;
+      active = false;
+    };
+    return withResult(completePending(), () => withResult(reconcileMemoryNow(), finish));
   }
 
   pi.on('session_start', onSessionStart);
@@ -1325,8 +1427,9 @@ export function createOrchestrator(pi, options = {}) {
       handler: async (args, ctx) => {
         if (!active) return;
         ctxRef = ctx;
+        await completePending();
         refreshContext();
-        reconcileMemoryNow();
+        await reconcileMemoryNow();
         const availability = computeAvailability();
         const availableIds = SELECTABLE_AGENT_IDS.filter(agentId => !availability[agentId]?.unavailable);
         const availableNames = availableIds.map(agentId => DISPLAY[agentId]);
