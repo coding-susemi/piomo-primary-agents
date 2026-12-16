@@ -22,7 +22,7 @@ import { resolve } from '../../contract/resolve.mjs';
 import {
   memoryPath, readMemory, readRoster, rosterPath,
 } from '../../contract/schema.mjs';
-import { MARKER_BEGIN, hasUnlockedReviewPolicy } from '../gate-adapter/adapter.mjs';
+import { logMissingAdapter, missingAdapter } from './adapter-diagnostic.mjs';
 import { installUi } from '../ui/install.mjs';
 import { isPrimaryMain } from './gate.mjs';
 import {
@@ -213,8 +213,7 @@ export function createOrchestrator(pi, options = {}) {
   const planReceipts = new Map();
   let cursor = initialCursor('sisyphus');
   let sessionId = DEFAULT_SESSION_ID;
-  let adapterPresent = false;
-  let adapterNoticeSent = false;
+  let adapterDiagnostic = null;
   let uiRefresh = null;
   let pendingModel = null;
   let switching = 0;
@@ -581,23 +580,17 @@ export function createOrchestrator(pi, options = {}) {
     });
   }
 
-  function detectAdapter(ctx) {
-    const paths = Array.isArray(ctx?.loadedExtensionPaths) ? ctx.loadedExtensionPaths : [];
-    const file = paths.find(path => /omo-task\.js$/i.test(String(path)));
-    if (!file) return false;
-    try {
-      const text = readFileSync(file, 'utf8');
-      return text.includes(MARKER_BEGIN) || hasUnlockedReviewPolicy(text);
-    } catch {
-      return false;
-    }
+  function warnMissingAdapter() {
+    if (!adapterDiagnostic) return;
+    const diagnostic = adapterDiagnostic;
+    adapterDiagnostic = null;
+    notify(ctxRef, ADAPTER_MISSING_NOTICE, 'warning');
+    logMissingAdapter(agentDir, diagnostic);
   }
 
   function observeUlwExecute() {
     mirror.ulwExecute(sessionKey());
-    if (adapterPresent || adapterNoticeSent) return;
-    adapterNoticeSent = true;
-    notify(ctxRef, ADAPTER_MISSING_NOTICE, 'warning');
+    warnMissingAdapter();
   }
 
   /**
@@ -1255,8 +1248,7 @@ export function createOrchestrator(pi, options = {}) {
     agentDir = typeof ctx.agentDir === 'string' ? ctx.agentDir : null;
     homeDir = agentDir ? dirname(agentDir) : null;
     sessionId = ctx.sessionManager?.getSessionId?.() ?? DEFAULT_SESSION_ID;
-    adapterPresent = detectAdapter(ctx);
-    adapterNoticeSent = false;
+    adapterDiagnostic = missingAdapter(ctx);
     ownEntryIds.clear();
     pendingUpdates.length = 0;
     warningKeys.clear();
@@ -1315,12 +1307,7 @@ export function createOrchestrator(pi, options = {}) {
     ctxRef = ctx;
     if (event?.source === INTERACTIVE_SOURCE) {
       const observed = mirror.observeInput(sessionKey(), event.text, event.source);
-      if (observed.execute) {
-        if (!adapterPresent && !adapterNoticeSent) {
-          adapterNoticeSent = true;
-          notify(ctx, ADAPTER_MISSING_NOTICE, 'warning');
-        }
-      }
+      if (observed.execute) warnMissingAdapter();
     }
     return withResult(completePending(), () => reconcileMemoryNow());
   }

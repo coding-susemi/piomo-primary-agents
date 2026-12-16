@@ -1262,6 +1262,12 @@ test('the adapter-missing notice appears once after an interactive execute', asy
   assert.equal(session.ui.calls.notify.filter(item => item.message === ADAPTER_MISSING_NOTICE).length, 1);
   await session.fire('input', { type: 'input', text: '/ulw-execute again', source: 'interactive' });
   assert.equal(session.ui.calls.notify.filter(item => item.message === ADAPTER_MISSING_NOTICE).length, 1);
+  const log = join(session.sandbox.agentDir, 'logs', 'primary-agent-adapter.jsonl');
+  assert.deepEqual(JSON.parse(readFileSync(log, 'utf8')), {
+    adapterPath: join(session.sandbox.root, 'tools', 'omo-task.js'),
+    generation: null,
+    missingHook: 'ulw-plan-review-unlock',
+  });
 });
 
 test('the gate mirror records interactive execute only and forgets on shutdown', () => {
