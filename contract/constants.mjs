@@ -35,7 +35,7 @@ export const BUILTIN_CHAINS = {
     { providers: ['dori-google'], model: 'gemini-4-hydrogen', variant: 'medium' },
     { providers: ['chatgpt-subscription'], model: 'gpt-6.2-sol', variant: 'medium' },
     { providers: ['commandcode'], model: 'deepseek/deepseek-v4.1-flash', variant: 'max' },
-    { providers: ['routeway'], model: 'deepseek/deepseek-v4.1-flash', variant: 'max' },
+    { providers: ['routeway'], model: 'deepseek-v4.1-flash', variant: 'max' },
   ],
   'daily-heavy': [
     { providers: ['dori-google'], model: 'gemini-4-neon', variant: 'xhigh' },

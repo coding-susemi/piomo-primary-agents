@@ -75,7 +75,7 @@ test('constants: builtin lanes preserve provider, model and thinking fallback or
     providers.map(provider => `${provider}/${model}:${variant}`).join(','));
   assert.deepEqual(chain('daily-normal'), [
     'dori-google/gemini-4-hydrogen:medium', 'chatgpt-subscription/gpt-6.2-sol:medium',
-    'commandcode/deepseek/deepseek-v4.1-flash:max', 'routeway/deepseek/deepseek-v4.1-flash:max',
+    'commandcode/deepseek/deepseek-v4.1-flash:max', 'routeway/deepseek-v4.1-flash:max',
   ]);
   assert.deepEqual(chain('daily-heavy'), [
     'dori-google/gemini-4-neon:xhigh', 'chatgpt-subscription/gpt-6.3-astra:xhigh',
@@ -89,6 +89,31 @@ test('constants: builtin lanes preserve provider, model and thinking fallback or
     'chatgpt-subscription/gpt-6.3-astra:xhigh', 'chatgpt-subscription/gpt-6.2-astra:high',
     'chatgpt-subscription/gpt-6.2-sol:high',
   ]);
+});
+
+test('resolve origin builtin: daily-normal routeway rung uses unprefixed deepseek-v4.1-flash', () => {
+  const ok = resolve({
+    agentId: 'atlas',
+    roster: defaultRoster(NOW),
+    memory: null,
+    laneOverrides: {},
+    registry: registry([{ provider: 'routeway', modelId: 'deepseek-v4.1-flash' }], ['routeway']),
+  });
+  assert.deepEqual(ok, {
+    provider: 'routeway',
+    modelId: 'deepseek-v4.1-flash',
+    thinking: 'max',
+    origin: 'builtin',
+  });
+
+  const wrongPrefix = resolve({
+    agentId: 'atlas',
+    roster: defaultRoster(NOW),
+    memory: null,
+    laneOverrides: {},
+    registry: registry([{ provider: 'routeway', modelId: 'deepseek/deepseek-v4.1-flash' }], ['routeway']),
+  });
+  assert.deepEqual(wrongPrefix, { unavailable: true, reason: 'not-found' });
 });
 
 test('resolve origin builtin: first authenticated rung of the default lane', () => {

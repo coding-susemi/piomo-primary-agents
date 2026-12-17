@@ -279,7 +279,7 @@ test('unpinned Atlas walks the active daily-normal chain without Claude', async 
     model('dori-google', 'gemini-4-hydrogen'),
     model('chatgpt-subscription', 'gpt-6.2-sol'),
     model('commandcode', 'deepseek/deepseek-v4.1-flash'),
-    model('routeway', 'deepseek/deepseek-v4.1-flash'),
+    model('routeway', 'deepseek-v4.1-flash'),
   ];
   for (const [index, target] of chain.entries()) {
     const s = sandbox(t, { daily: [], models: [...baseModels, ...chain.slice(index)] });

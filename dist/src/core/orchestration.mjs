@@ -53,7 +53,7 @@ const EXECUTE_VALUE_OPTIONS = new Set([
   '--worktree', '--model', '--out', '--session', '--plan', '--cwd', '--repo', '--branch',
   '--agent', '--expected-plan-sha256', '--brief',
 ]);
-const EXECUTE_SWITCHES = new Set(['--light', '--make-pr']);
+const EXECUTE_SWITCHES = new Set(['--light', '--make-pr', '--ship']);
 
 const RING = LEAD_ROLES;
 const DEFAULT_SESSION_ID = 'default';

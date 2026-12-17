@@ -446,6 +446,25 @@ test('options and the original command form are preserved in the forwarded comma
   assert.equal(session.ui.calls.hostSubmit[0].text, '/skill:ulw-execute --light lead-hephaestus --make-pr');
 });
 
+test('--ship switch is accepted before or after the slug, forwarded once, and rejected when duplicated', async t => {
+  const session = makeSession(t);
+  writePlan(session.sandbox, 'lead-atlas', 'Execution lead: atlas\nExecution rationale: 이유');
+  await session.start('resume');
+
+  await session.ui.editor.onSubmit('/ulw-execute lead-atlas --ship');
+  assert.equal(session.orchestration.current, 'atlas');
+  assert.equal(session.ui.calls.hostSubmit.length, 1);
+  assert.equal(session.ui.calls.hostSubmit[0].text, '/ulw-execute lead-atlas --ship');
+
+  await session.ui.editor.onSubmit('/skill:ulw-execute --ship lead-atlas');
+  assert.equal(session.ui.calls.hostSubmit.length, 2);
+  assert.equal(session.ui.calls.hostSubmit[1].text, '/skill:ulw-execute --ship lead-atlas');
+
+  await session.ui.editor.onSubmit('/ulw-execute --ship lead-atlas --ship');
+  assert.equal(session.ui.calls.hostSubmit.length, 2);
+  assert.match(session.ui.calls.notify.at(-1).message, /중복 옵션: --ship/);
+});
+
 test('an explicit name that does not exist never falls through to another plan', async t => {
   const session = makeSession(t);
   writePlan(session.sandbox, 'lead-hephaestus', 'Execution lead: hephaestus\nExecution rationale: 이유');
