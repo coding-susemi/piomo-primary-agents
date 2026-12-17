@@ -1,7 +1,6 @@
 // Primary-agent tool policy.
 //
-// PiOMO no longer restricts a planner role's tools: Prometheus keeps only its
-// display name and model preset, and Atlas is retired from new selection. The
+// PiOMO imposes no role-specific tool or write locks, including for Atlas. The
 // host's own tool registration, permissions and review gates stay authoritative,
 // so this module refuses only an unknown primary agent id (a corrupt or stale
 // identity entry). Keeping that single guard means a malformed identity cannot

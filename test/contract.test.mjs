@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
-  AGENT_IDS, BUILTIN_CHAINS, COLORS, DEFAULT_LANE, DISPLAY, LANES, THINKING,
+  AGENT_IDS, BUILTIN_CHAINS, COLORS, DEFAULT_LANE, DISPLAY, LANES, RETIRED_AGENT_IDS, SELECTABLE_AGENT_IDS, THINKING,
 } from '../contract/constants.mjs';
 import {
   defaultRoster, memoryPath, readMemory, readRoster, resetAgentMemory,
@@ -53,11 +53,13 @@ function memoryFor(agentId, revision, model, thinking) {
   };
 }
 
-const BUILTIN_DAILY = [{ provider: 'anthropic-subscription', modelId: 'claude-opus-5-5' }];
-const BUILTIN_GEEKY = [{ provider: 'chatgpt-subscription', modelId: 'gpt-6.1-sol-fast' }];
+const BUILTIN_DAILY = [{ provider: 'dori-google', modelId: 'gemini-4-hydrogen' }];
+const BUILTIN_GEEKY = [{ provider: 'chatgpt-subscription', modelId: 'gpt-6.3-astra' }];
 
 test('constants: agent ids, display names, colours, lanes and thinking are fixed', () => {
   assert.deepEqual(AGENT_IDS, ['sisyphus', 'hephaestus', 'prometheus', 'atlas']);
+  assert.deepEqual(SELECTABLE_AGENT_IDS, AGENT_IDS);
+  assert.deepEqual(RETIRED_AGENT_IDS, []);
   assert.deepEqual(AGENT_IDS.map(id => DISPLAY[id]), ['Sisyphus', 'Hephaestus', 'Prometheus', 'Atlas']);
   assert.deepEqual(AGENT_IDS.map(id => COLORS[id]), ['#00CED1', '#D97706', '#A78BFA', '#10B981']);
   assert.deepEqual(LANES, ['daily-normal', 'daily-heavy', 'geeky-normal', 'geeky-heavy']);
@@ -67,36 +69,25 @@ test('constants: agent ids, display names, colours, lanes and thinking are fixed
   assert.deepEqual(THINKING, ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 });
 
-test('constants: builtin chains keep the switcher order, variants and provider lists', () => {
-  assert.deepEqual(Object.keys(BUILTIN_CHAINS), ['daily-normal', 'daily-heavy', 'geeky-normal', 'geeky-heavy']);
-  assert.deepEqual(BUILTIN_CHAINS['daily-normal'].map(rung => [rung.model, rung.variant]), [
-    ['claude-opus-5-5', 'medium'], ['kimi-k3', 'max'], ['glm-5.3', 'max'],
+test('constants: builtin lanes preserve provider, model and thinking fallback order', () => {
+  assert.deepEqual(Object.keys(BUILTIN_CHAINS), LANES);
+  const chain = lane => BUILTIN_CHAINS[lane].map(({ providers, model, variant }) =>
+    providers.map(provider => `${provider}/${model}:${variant}`).join(','));
+  assert.deepEqual(chain('daily-normal'), [
+    'dori-google/gemini-4-hydrogen:medium', 'chatgpt-subscription/gpt-6.2-sol:medium',
+    'commandcode/deepseek/deepseek-v4.1-flash:max', 'routeway/deepseek/deepseek-v4.1-flash:max',
   ]);
-  assert.deepEqual(BUILTIN_CHAINS['daily-heavy'].map(rung => [rung.model, rung.variant]), [
-    ['claude-fable-5-1', 'xhigh'],
+  assert.deepEqual(chain('daily-heavy'), [
+    'dori-google/gemini-4-neon:xhigh', 'chatgpt-subscription/gpt-6.3-astra:xhigh',
+    'commandcode/deepseek/deepseek-v4-pro:max',
   ]);
-  assert.deepEqual(BUILTIN_CHAINS['geeky-normal'].map(rung => [rung.model, rung.variant]), [
-    ['gpt-6.1-sol-fast', 'medium'], ['gpt-6.1-sol', 'medium'], ['gpt-5.6-sol', 'medium'],
+  assert.deepEqual(chain('geeky-normal'), [
+    'chatgpt-subscription/gpt-6.3-astra:high', 'chatgpt-subscription/gpt-6.2-sol:medium',
+    'chatgpt-subscription/gpt-6.1-terra:medium', 'openai-opencodex/gpt-5.6-sol:medium',
   ]);
-  assert.deepEqual(BUILTIN_CHAINS['geeky-heavy'].map(rung => [rung.model, rung.variant]), [
-    ['gpt-6-astra', 'high'],
-  ]);
-  assert.deepEqual(BUILTIN_CHAINS['daily-normal'][0].providers, [
-    'anthropic-subscription', 'anthropic', 'anthropic-api', 'github-copilot', 'opencode',
-  ]);
-  assert.deepEqual(BUILTIN_CHAINS['daily-normal'][1].providers, [
-    'kimi-coding', 'kimi-for-coding', 'moonshotai', 'opencode-go',
-  ]);
-  assert.deepEqual(BUILTIN_CHAINS['daily-normal'][2].providers, ['zai', 'zai-coding-cn', 'opencode-go']);
-  assert.deepEqual(BUILTIN_CHAINS['daily-heavy'][0].providers, [
-    'anthropic-subscription', 'anthropic', 'anthropic-api', 'github-copilot', 'opencode',
-  ]);
-  assert.deepEqual(BUILTIN_CHAINS['geeky-normal'][0].providers, ['chatgpt-subscription', 'openai']);
-  assert.deepEqual(BUILTIN_CHAINS['geeky-normal'][2].providers, [
-    'chatgpt-subscription', 'openai', 'github-copilot', 'opencode',
-  ]);
-  assert.deepEqual(BUILTIN_CHAINS['geeky-heavy'][0].providers, [
-    'chatgpt-subscription', 'openai', 'github-copilot', 'opencode',
+  assert.deepEqual(chain('geeky-heavy'), [
+    'chatgpt-subscription/gpt-6.3-astra:xhigh', 'chatgpt-subscription/gpt-6.2-astra:high',
+    'chatgpt-subscription/gpt-6.2-sol:high',
   ]);
 });
 
@@ -106,11 +97,11 @@ test('resolve origin builtin: first authenticated rung of the default lane', () 
     roster: defaultRoster(NOW),
     memory: null,
     laneOverrides: {},
-    registry: registry(BUILTIN_DAILY, ['anthropic-subscription']),
+    registry: registry(BUILTIN_DAILY, ['dori-google']),
   });
   assert.deepEqual(result, {
-    provider: 'anthropic-subscription',
-    modelId: 'claude-opus-5-5',
+    provider: 'dori-google',
+    modelId: 'gemini-4-hydrogen',
     thinking: 'medium',
     origin: 'builtin',
   });
@@ -124,11 +115,11 @@ test('resolve origin lane: a P8 lane override replaces the builtin chain', () =>
     laneOverrides: { 'daily-normal': { models: [{ model: 'custom-heavy', variant: 'high' }] } },
     registry: registry([
       ...BUILTIN_DAILY,
-      { provider: 'anthropic-subscription', modelId: 'custom-heavy' },
-    ], ['anthropic-subscription']),
+      { provider: 'dori-google', modelId: 'custom-heavy' },
+    ], ['dori-google']),
   });
   assert.deepEqual(result, {
-    provider: 'anthropic-subscription',
+    provider: 'dori-google',
     modelId: 'custom-heavy',
     thinking: 'high',
     origin: 'lane',
@@ -147,7 +138,7 @@ test('resolve origin pin: the roster pin beats the lane chain', () => {
     registry: registry([
       ...BUILTIN_DAILY,
       { provider: 'zai', modelId: 'glm-5.3' },
-    ], ['anthropic-subscription', 'zai']),
+    ], ['dori-google', 'zai']),
   });
   assert.deepEqual(result, {
     provider: 'zai',
@@ -168,7 +159,7 @@ test('resolve origin memory: memory written for the current rev wins', () => {
     registry: registry([
       ...BUILTIN_DAILY,
       { provider: 'kimi-coding', modelId: 'kimi-k3' },
-    ], ['anthropic-subscription', 'kimi-coding']),
+    ], ['dori-google', 'kimi-coding']),
   });
   assert.deepEqual(result, {
     provider: 'kimi-coding',
@@ -204,8 +195,8 @@ test('pin and lane changes bump rev and beat older memory', () => {
   const reg = registry([
     { provider: 'kimi-coding', modelId: 'kimi-k3' },
     { provider: 'zai', modelId: 'glm-5.3' },
-    { provider: 'anthropic-subscription', modelId: 'claude-fable-5-1' },
-  ], ['kimi-coding', 'zai', 'anthropic-subscription']);
+    { provider: 'dori-google', modelId: 'gemini-4-neon' },
+  ], ['kimi-coding', 'zai', 'dori-google']);
 
   const before = resolve({ agentId: 'sisyphus', roster, memory, laneOverrides: {}, registry: reg });
   assert.equal(before.origin, 'memory');
@@ -228,42 +219,26 @@ test('pin and lane changes bump rev and beat older memory', () => {
   };
   const afterHeavyLane = resolve({ agentId: 'sisyphus', roster: noPin, memory, laneOverrides: {}, registry: reg });
   assert.equal(afterHeavyLane.origin, 'builtin');
-  assert.equal(afterHeavyLane.modelId, 'claude-fable-5-1');
+  assert.equal(afterHeavyLane.modelId, 'gemini-4-neon');
   assert.equal(afterHeavyLane.thinking, 'xhigh');
 
   roster = resetAgentMemory(roster, 'sisyphus');
   assert.equal(roster.agents.sisyphus.rev, 5);
 });
 
-test('resolve prefers anthropic-subscription over anthropic for the same model', () => {
-  const result = resolve({
-    agentId: 'sisyphus',
-    roster: defaultRoster(NOW),
-    memory: null,
-    laneOverrides: {},
-    registry: registry([
-      { provider: 'anthropic', modelId: 'claude-opus-5-5' },
-      { provider: 'anthropic-subscription', modelId: 'claude-opus-5-5' },
-    ], ['anthropic-subscription']),
+for (const [auth, expected] of [[['routeway', 'commandcode'], 'commandcode'], [['routeway'], 'routeway']]) {
+  test(`resolve follows lane provider priority with ${auth.join(' and ')} authenticated`, () => {
+    const model = 'deepseek/deepseek-v4.1-flash';
+    const providers = ['commandcode', 'routeway'];
+    const result = resolve({
+      agentId: 'atlas',
+      roster: defaultRoster(NOW),
+      laneOverrides: { 'daily-normal': { models: [{ model, providers, variant: 'high' }] } },
+      registry: registry([{ provider: 'routeway', modelId: model }, { provider: 'commandcode', modelId: model }], auth),
+    });
+    assert.deepEqual(result, { provider: expected, modelId: model, thinking: 'high', origin: 'lane' });
   });
-  assert.equal(result.provider, 'anthropic-subscription');
-  assert.equal(result.origin, 'builtin');
-});
-
-test('resolve walks providers in order and skips a provider without auth', () => {
-  const result = resolve({
-    agentId: 'sisyphus',
-    roster: defaultRoster(NOW),
-    memory: null,
-    laneOverrides: {},
-    registry: registry([
-      { provider: 'anthropic-subscription', modelId: 'claude-opus-5-5' },
-      { provider: 'anthropic', modelId: 'claude-opus-5-5' },
-    ], ['anthropic']),
-  });
-  assert.equal(result.provider, 'anthropic');
-  assert.equal(result.origin, 'builtin');
-});
+}
 
 test('resolve skips an unauthenticated rung and uses the next one', () => {
   const result = resolve({
@@ -272,15 +247,14 @@ test('resolve skips an unauthenticated rung and uses the next one', () => {
     memory: null,
     laneOverrides: {},
     registry: registry([
-      { provider: 'anthropic', modelId: 'claude-opus-5-5' },
-      { provider: 'opencode', modelId: 'claude-opus-5-5' },
-      { provider: 'kimi-coding', modelId: 'kimi-k3' },
-    ], ['kimi-coding']),
+      ...BUILTIN_DAILY,
+      { provider: 'chatgpt-subscription', modelId: 'gpt-6.2-sol' },
+    ], ['chatgpt-subscription']),
   });
   assert.deepEqual(result, {
-    provider: 'kimi-coding',
-    modelId: 'kimi-k3',
-    thinking: 'max',
+    provider: 'chatgpt-subscription',
+    modelId: 'gpt-6.2-sol',
+    thinking: 'medium',
     origin: 'builtin',
   });
 });
@@ -298,10 +272,10 @@ test('resolve skips an ambiguous unqualified pin and falls through to the lane',
       { provider: 'openai', modelId: 'shared-model' },
       { provider: 'chatgpt-subscription', modelId: 'shared-model' },
       ...BUILTIN_DAILY,
-    ], ['openai', 'chatgpt-subscription', 'anthropic-subscription']),
+    ], ['openai', 'chatgpt-subscription', 'dori-google']),
   });
   assert.equal(result.origin, 'builtin');
-  assert.equal(result.modelId, 'claude-opus-5-5');
+  assert.equal(result.modelId, 'gemini-4-hydrogen');
 });
 
 test('resolve reports ambiguous when an unqualified id matches two providers and no lane resolves', () => {
@@ -323,16 +297,14 @@ test('resolve reports ambiguous when an unqualified id matches two providers and
 
 test('hephaestus rejects a non-GPT pin and is unavailable without a GPT lane', () => {
   const roster = rosterWith(current => {
-    current.agents.hephaestus.pin = { provider: 'anthropic-subscription', modelId: 'claude-opus-5-5', thinking: 'medium' };
+    current.agents.hephaestus.pin = { ...BUILTIN_DAILY[0], thinking: 'medium' };
   });
   const result = resolve({
     agentId: 'hephaestus',
     roster,
     memory: null,
     laneOverrides: {},
-    registry: registry([
-      { provider: 'anthropic-subscription', modelId: 'claude-opus-5-5' },
-    ], ['anthropic-subscription']),
+    registry: registry(BUILTIN_DAILY, ['dori-google']),
   });
   assert.deepEqual(result, { unavailable: true, reason: 'non-gpt' });
 });
@@ -343,17 +315,17 @@ test('hephaestus ignores non-GPT memory and resolves a GPT lane rung', () => {
   const result = resolve({
     agentId: 'hephaestus',
     roster,
-    memory: memoryFor('hephaestus', 1, { provider: 'anthropic-subscription', modelId: 'claude-opus-5-5' }, 'high'),
+    memory: memoryFor('hephaestus', 1, BUILTIN_DAILY[0], 'high'),
     laneOverrides: {},
     registry: registry([
-      { provider: 'anthropic-subscription', modelId: 'claude-opus-5-5' },
+      ...BUILTIN_DAILY,
       ...BUILTIN_GEEKY,
-    ], ['anthropic-subscription', 'chatgpt-subscription']),
+    ], ['dori-google', 'chatgpt-subscription']),
   });
   assert.deepEqual(result, {
     provider: 'chatgpt-subscription',
-    modelId: 'gpt-6.1-sol-fast',
-    thinking: 'medium',
+    modelId: 'gpt-6.3-astra',
+    thinking: 'high',
     origin: 'builtin',
   });
 });
@@ -485,7 +457,7 @@ test('roster validator rejects every rejection class', async t => {
 });
 
 test('memory validator rejects every rejection class', async t => {
-  const base = memoryFor('atlas', 3, { provider: 'anthropic-subscription', modelId: 'claude-opus-5-5' }, 'high');
+  const base = memoryFor('atlas', 3, BUILTIN_DAILY[0], 'high');
   const cases = [
     ['non-object root', () => 'memory'],
     ['wrong version', memory => ({ ...memory, v: 2 })],

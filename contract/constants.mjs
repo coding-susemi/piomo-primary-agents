@@ -3,9 +3,7 @@
 
 export const AGENT_IDS = ['sisyphus', 'hephaestus', 'prometheus', 'atlas'];
 
-// Atlas is retired: its id and stored history stay valid so an old session or
-// roster is not rewritten, but no new selection may enter it.
-export const RETIRED_AGENT_IDS = Object.freeze(['atlas']);
+export const RETIRED_AGENT_IDS = Object.freeze([]);
 export const SELECTABLE_AGENT_IDS = AGENT_IDS.filter(id => !RETIRED_AGENT_IDS.includes(id));
 
 export const DISPLAY = {
@@ -31,57 +29,29 @@ export const DEFAULT_LANE = {
   atlas: 'daily-normal',
 };
 
-// Copied verbatim from OMO_Native_Profile_Switcher.ps1:792-805. Each rung keeps
-// its ordered provider list; resolution walks that list, so a subscription
-// provider wins over a metered one for the same model.
+// Each provider/model pair is a separate fallback rung.
 export const BUILTIN_CHAINS = {
   'daily-normal': [
-    {
-      providers: ['anthropic-subscription', 'anthropic', 'anthropic-api', 'github-copilot', 'opencode'],
-      model: 'claude-opus-5-5',
-      variant: 'medium',
-    },
-    {
-      providers: ['kimi-coding', 'kimi-for-coding', 'moonshotai', 'opencode-go'],
-      model: 'kimi-k3',
-      variant: 'max',
-    },
-    {
-      providers: ['zai', 'zai-coding-cn', 'opencode-go'],
-      model: 'glm-5.3',
-      variant: 'max',
-    },
+    { providers: ['dori-google'], model: 'gemini-4-hydrogen', variant: 'medium' },
+    { providers: ['chatgpt-subscription'], model: 'gpt-6.2-sol', variant: 'medium' },
+    { providers: ['commandcode'], model: 'deepseek/deepseek-v4.1-flash', variant: 'max' },
+    { providers: ['routeway'], model: 'deepseek/deepseek-v4.1-flash', variant: 'max' },
   ],
   'daily-heavy': [
-    {
-      providers: ['anthropic-subscription', 'anthropic', 'anthropic-api', 'github-copilot', 'opencode'],
-      model: 'claude-fable-5-1',
-      variant: 'xhigh',
-    },
+    { providers: ['dori-google'], model: 'gemini-4-neon', variant: 'xhigh' },
+    { providers: ['chatgpt-subscription'], model: 'gpt-6.3-astra', variant: 'xhigh' },
+    { providers: ['commandcode'], model: 'deepseek/deepseek-v4-pro', variant: 'max' },
   ],
   'geeky-normal': [
-    {
-      providers: ['chatgpt-subscription', 'openai'],
-      model: 'gpt-6.1-sol-fast',
-      variant: 'medium',
-    },
-    {
-      providers: ['chatgpt-subscription', 'openai'],
-      model: 'gpt-6.1-sol',
-      variant: 'medium',
-    },
-    {
-      providers: ['chatgpt-subscription', 'openai', 'github-copilot', 'opencode'],
-      model: 'gpt-5.6-sol',
-      variant: 'medium',
-    },
+    { providers: ['chatgpt-subscription'], model: 'gpt-6.3-astra', variant: 'high' },
+    { providers: ['chatgpt-subscription'], model: 'gpt-6.2-sol', variant: 'medium' },
+    { providers: ['chatgpt-subscription'], model: 'gpt-6.1-terra', variant: 'medium' },
+    { providers: ['openai-opencodex'], model: 'gpt-5.6-sol', variant: 'medium' },
   ],
   'geeky-heavy': [
-    {
-      providers: ['chatgpt-subscription', 'openai', 'github-copilot', 'opencode'],
-      model: 'gpt-6-astra',
-      variant: 'high',
-    },
+    { providers: ['chatgpt-subscription'], model: 'gpt-6.3-astra', variant: 'xhigh' },
+    { providers: ['chatgpt-subscription'], model: 'gpt-6.2-astra', variant: 'high' },
+    { providers: ['chatgpt-subscription'], model: 'gpt-6.2-sol', variant: 'high' },
   ],
 };
 

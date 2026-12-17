@@ -12,7 +12,8 @@ function root(t) {
 }
 
 test('policy: every known primary agent keeps its own tools', () => {
-  for (const agentId of ['sisyphus', 'hephaestus', 'prometheus']) {
+  for (const agentId of ['sisyphus', 'hephaestus', 'prometheus', 'atlas']) {
+    assert.deepEqual(verdict('write', { path: 'src/a.js' }, { agentId }), { allow: true });
     assert.deepEqual(verdict('edit', { path: 'src/a.js' }, { agentId }), { allow: true });
     assert.deepEqual(verdict('bash', { command: 'rm -rf src' }, { agentId }), { allow: true });
     assert.deepEqual(verdict('task', { category: 'quick' }, { agentId }), { allow: true });

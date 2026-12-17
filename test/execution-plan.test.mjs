@@ -5,12 +5,13 @@ import {
   parseExecutionLead,
   resolveExecutionLead,
   selectExecutionPlan,
+  validateExecutionLead,
 } from '../src/core/execution-plan.mjs';
 
 const plan = (fields, extra = '') => `# example\n\n## TL;DR (For humans)\n목표 한 줄.\n${fields}\n\n${extra}## Scope\n본문\n\n## Todos\n- [ ] 1. 일\n`;
 
 test('a requested lead with a reason is declared as written', () => {
-  for (const lead of ['sisyphus', 'hephaestus']) {
+  for (const lead of ['sisyphus', 'hephaestus', 'atlas']) {
     const parsed = parseExecutionLead(plan(`Execution lead: ${lead}\nExecution rationale: 저장 복구를 끝까지 검수`));
     assert.equal(parsed.status, 'declared');
     assert.equal(parsed.lead, lead);
@@ -37,7 +38,8 @@ test('one field, an unknown role, a duplicate, or an empty reason is invalid', (
   const cases = [
     ['Execution lead: hephaestus', 'rationale-missing'],
     ['Execution rationale: 이유', 'lead-missing'],
-    ['Execution lead: atlas\nExecution rationale: 이유', 'lead-invalid'],
+    ['Execution lead: prometheus\nExecution rationale: 이유', 'lead-invalid'],
+    ['Execution lead: nobody', 'lead-invalid'],
     ['Execution lead: hephaestus\nExecution rationale:    ', 'rationale-empty'],
     ['Execution lead: hephaestus\nExecution lead: sisyphus\nExecution rationale: 이유', 'lead-duplicate'],
     ['Execution lead: hephaestus\nExecution rationale: 하나\nExecution rationale: 둘', 'rationale-duplicate'],
@@ -46,8 +48,34 @@ test('one field, an unknown role, a duplicate, or an empty reason is invalid', (
     const parsed = parseExecutionLead(plan(fields));
     assert.equal(parsed.status, 'invalid', fields);
     assert.equal(parsed.reason, reason, fields);
-    assert.equal(resolveExecutionLead(plan(fields)).ok, false, fields);
+    assert.deepEqual(resolveExecutionLead(plan(fields)), { ok: false, reason, lead: null, rationale: null }, fields);
   }
+});
+
+test('hidden headings and declarations cannot override the real CRLF plan', () => {
+  const text = [
+    '  ````md', '~~~', '```', '## TL;DR', 'Execution lead: sisyphus', 'Execution rationale: example',
+    '<!--', '`````', '<!-- example', '## TL;DR', '~~~', '-->',
+    '## TL;DR', '~~~~', '```', '~~~', '## Scope', 'Execution lead: nobody', '~~~~',
+    '<!--', 'Execution rationale: example', '## Scope', '-->',
+    'Execution lead: atlas', 'Execution rationale: Verify integration', '## Scope', 'Execution lead: nobody',
+  ].join('\r\n');
+  assert.deepEqual(resolveExecutionLead(text), { ok: true, lead: 'atlas', rationale: 'Verify integration' });
+});
+
+test('strict validation requires an explicit execution role and meaningful rationale', () => {
+  for (const lead of ['sisyphus', 'hephaestus', 'atlas']) {
+    const text = plan(`Execution lead: ${lead}\nExecution rationale: Review migration`);
+    assert.deepEqual(validateExecutionLead(text), { ok: true, lead, rationale: 'Review migration' });
+  }
+  for (const text of ['# no summary', plan(''), plan('Execution lead: atlas'),
+    ...['  ', '<fill>', 'atlas', 'sisyphus', 'hephaestus', 'sisyphus|hephaestus|atlas', '<!-- hidden -->']
+      .map(reason => plan(`Execution lead: atlas\nExecution rationale: ${reason}`))]) {
+    assert.equal(validateExecutionLead(text).ok, false, text);
+  }
+  const invalid = validateExecutionLead(plan('Execution lead: prometheus'));
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.reason, 'lead-invalid');
 });
 
 test('only column-0 fields inside the TL;DR section count', () => {

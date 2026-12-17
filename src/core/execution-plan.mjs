@@ -4,30 +4,61 @@
 // tests all call these functions, so the same file cannot be classified twice with
 // different answers. Pure ESM: Node built-ins only, no SDK import.
 
-export const LEAD_ROLES = Object.freeze(['sisyphus', 'hephaestus']);
+export const LEAD_ROLES = Object.freeze(['sisyphus', 'hephaestus', 'atlas']);
 export const DEFAULT_LEAD = 'sisyphus';
 
 const TLDR_HEADING = /^## TL;DR\b/;
 const HEADING = /^## /;
 const LEAD_FIELD = /^Execution lead:(.*)$/;
 const RATIONALE_FIELD = /^Execution rationale:(.*)$/;
-const FENCE = /^(?:```|~~~)/;
+const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 
 // The contract reads only the TL;DR section at column 0. Indented fields,
 // fields in another section, and fields inside a fenced example are not
 // declarations; a plan that never states a lead stays the legacy default.
 export function tldrBlock(text) {
   const lines = String(text ?? '').split(/\r?\n/);
-  const start = lines.findIndex((line) => TLDR_HEADING.test(line));
-  if (start < 0) return null;
-  let end = lines.length;
-  for (let index = start + 1; index < lines.length; index += 1) {
-    if (HEADING.test(lines[index])) {
-      end = index;
-      break;
+  let startLine = null;
+  let fence = null;
+  let comment = false;
+  const body = [];
+  for (const [index, line] of lines.entries()) {
+    // A fence in a comment (or a comment in a fence) is literal text.
+    const marker = comment ? null : FENCE.exec(line)?.[1];
+    if (fence) {
+      if (marker?.startsWith(fence) && line.trim() === marker) fence = null;
+      continue;
+    }
+    if (marker) {
+      fence = marker;
+      continue;
+    }
+
+    // Leave a space so removing a comment cannot create a column-zero field.
+    let visible = '';
+    let offset = 0;
+    while (offset < line.length) {
+      const delimiter = comment ? '-->' : '<!--';
+      const at = line.indexOf(delimiter, offset);
+      if (at < 0) {
+        if (!comment) visible += line.slice(offset);
+        break;
+      }
+      if (!comment) visible += line.slice(offset, at);
+      visible += ' ';
+      comment = !comment;
+      offset = at + delimiter.length;
+    }
+
+    if (startLine === null) {
+      if (TLDR_HEADING.test(visible)) startLine = index + 1;
+    } else if (HEADING.test(visible)) {
+      return { lines: body, startLine, endLine: index };
+    } else {
+      body.push(visible);
     }
   }
-  return { lines: lines.slice(start + 1, end), startLine: start + 1, endLine: end };
+  return startLine === null ? null : { lines: body, startLine, endLine: lines.length };
 }
 
 export function parseExecutionLead(text) {
@@ -36,13 +67,7 @@ export function parseExecutionLead(text) {
 
   const leads = [];
   const rationales = [];
-  let fenced = false;
   for (const line of block.lines) {
-    if (FENCE.test(line)) {
-      fenced = !fenced;
-      continue;
-    }
-    if (fenced) continue;
     const lead = LEAD_FIELD.exec(line);
     if (lead) leads.push(lead[1].trim());
     const rationale = RATIONALE_FIELD.exec(line);
@@ -53,18 +78,18 @@ export function parseExecutionLead(text) {
     return { status: 'unspecified', lead: null, rationale: null };
   }
   if (leads.length > 1) return { status: 'invalid', lead: null, rationale: null, reason: 'lead-duplicate' };
-  if (rationales.length > 1) {
-    return { status: 'invalid', lead: null, rationale: null, reason: 'rationale-duplicate' };
-  }
   if (leads.length === 0) return { status: 'invalid', lead: null, rationale: null, reason: 'lead-missing' };
-  if (rationales.length === 0) {
-    return { status: 'invalid', lead: null, rationale: null, reason: 'rationale-missing' };
-  }
   const lead = leads[0];
-  const rationale = rationales[0];
   if (!LEAD_ROLES.includes(lead)) {
     return { status: 'invalid', lead: null, rationale: null, reason: 'lead-invalid' };
   }
+  if (rationales.length > 1) {
+    return { status: 'invalid', lead: null, rationale: null, reason: 'rationale-duplicate' };
+  }
+  if (rationales.length === 0) {
+    return { status: 'invalid', lead: null, rationale: null, reason: 'rationale-missing' };
+  }
+  const rationale = rationales[0];
   if (!rationale) return { status: 'invalid', lead: null, rationale: null, reason: 'rationale-empty' };
   return { status: 'declared', lead, rationale };
 }
@@ -74,11 +99,29 @@ export function parseExecutionLead(text) {
 // to execution, exactly like the authoring check.
 export function resolveExecutionLead(text) {
   const parsed = parseExecutionLead(text);
-  if (parsed.status === 'declared') return { ok: true, lead: parsed.lead, rationale: parsed.rationale };
-  if (parsed.status === 'unspecified' || parsed.status === 'absent') {
-    return { ok: true, lead: DEFAULT_LEAD, rationale: null, defaulted: true };
+  switch (parsed.status) {
+    case 'declared':
+      return { ok: true, lead: parsed.lead, rationale: parsed.rationale };
+    case 'unspecified':
+    case 'absent':
+      return { ok: true, lead: DEFAULT_LEAD, rationale: null, defaulted: true };
+    case 'invalid':
+      return { ok: false, lead: null, rationale: null, reason: parsed.reason };
+    default:
+      throw new TypeError(`Unknown execution lead status: ${parsed.status}`);
   }
-  return { ok: false, lead: null, rationale: null, reason: parsed.reason };
+}
+
+// New plans must justify an explicit choice; legacy execution may still default.
+export function validateExecutionLead(text) {
+  const result = resolveExecutionLead(text);
+  if (!result.ok) return result;
+  if (result.defaulted) return { ok: false, reason: 'lead-missing' };
+  const { rationale } = result;
+  if (/^<.*>$/.test(rationale) || LEAD_ROLES.includes(rationale) || rationale === LEAD_ROLES.join('|')) {
+    return { ok: false, reason: 'rationale-placeholder' };
+  }
+  return result;
 }
 
 const unique = (values) => [...new Set(values.filter((value) => typeof value === 'string' && value))];
