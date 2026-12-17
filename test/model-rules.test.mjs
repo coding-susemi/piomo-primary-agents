@@ -262,6 +262,39 @@ test('every unusable higher-priority candidate is visible before a valid lane su
   assert.match(s.warnings[1], /pin sub\/absent-pin: unregistered; using sub\/lane/);
 });
 
+test('Atlas applies an explicit non-Muse opencode-go roster pin with max thinking', async t => {
+  const target = model('opencode-go', 'deepseek-v4.1-flash');
+  const s = sandbox(t, { models: [...baseModels, target] });
+  s.saveRoster(setAgentPin(s.roster, 'atlas', pin(target.provider, target.id, 'max')));
+  await s.start();
+  await s.orchestrator.switchTo('atlas');
+  resolved(t, s, 'opencode-go/deepseek-v4.1-flash', 'atlas', 'pin');
+  assert.deepEqual(s.ctx.model, target);
+  assert.equal(s.ctx.thinkingLevel, 'max');
+  assert.deepEqual(s.warnings, []);
+});
+
+test('unpinned Atlas walks the active daily-normal chain without Claude', async t => {
+  const chain = [
+    model('dori-google', 'gemini-4-hydrogen'),
+    model('chatgpt-subscription', 'gpt-6.2-sol'),
+    model('commandcode', 'deepseek/deepseek-v4.1-flash'),
+    model('routeway', 'deepseek/deepseek-v4.1-flash'),
+  ];
+  for (const [index, target] of chain.entries()) {
+    const s = sandbox(t, { daily: [], models: [...baseModels, ...chain.slice(index)] });
+    const find = s.ctx.modelRegistry.find;
+    s.ctx.modelRegistry.find = (provider, id) => {
+      assert.doesNotMatch(id, /claude/i);
+      return find(provider, id);
+    };
+    await s.start();
+    await s.orchestrator.switchTo('atlas');
+    resolved(t, s, `${target.provider}/${target.id}`, 'atlas', 'builtin');
+    assert.deepEqual(s.ctx.model, target);
+  }
+});
+
 test('Muse is admitted for an opencode-go lane', async t => {
   const s = sandbox(t, {
     models: [...baseModels, model('opencode-go', 'muse')],

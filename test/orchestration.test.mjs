@@ -365,16 +365,17 @@ test('a worker or rpc session stays inert', async t => {
   assert.deepEqual(entryAgents(session), []);
 });
 
-test('a resumed legacy Atlas identity moves to Sisyphus and keeps its history', async t => {
+test('a resumed Atlas keeps its identity and leaves the host prompt untouched', async t => {
   const session = makeSession(t, { branch: resumedBranch('atlas') });
   await session.start('resume');
 
-  assert.equal(session.orchestration.current, 'sisyphus');
-  assert.deepEqual(entryAgents(session), ['sisyphus']);
+  assert.equal(session.orchestration.current, 'atlas');
+  assert.deepEqual(entryAgents(session), []);
+  assert.equal(await session.fire('before_agent_start', { systemPrompt: 'BASE' }), undefined);
   assert.ok(session.branch.some(entry => entry.data?.agentId === 'atlas'), 'old identity entry is preserved');
 });
 
-test('/agent: the picker lists three selectable agents, Atlas is refused, unknown names list them', async t => {
+test('/agent: the picker and unknown names list all four roles and Atlas is selectable', async t => {
   const session = makeSession(t);
   await session.start('resume');
   const command = session.commands.get('agent');
@@ -382,19 +383,30 @@ test('/agent: the picker lists three selectable agents, Atlas is refused, unknow
   session.ui.setSelect(() => 'Prometheus');
   await command.handler('', session.ctx);
   assert.equal(session.orchestration.current, 'prometheus');
-  assert.deepEqual(session.ui.calls.select.at(-1).names, ['Sisyphus', 'Hephaestus', 'Prometheus']);
+  assert.deepEqual(session.ui.calls.select.at(-1).names, ['Sisyphus', 'Hephaestus', 'Prometheus', 'Atlas']);
 
   await command.handler('atlas', session.ctx);
-  assert.equal(session.orchestration.current, 'prometheus');
-  assert.match(session.ui.calls.notify.at(-1).message, /Atlas는 퇴역/);
+  assert.equal(session.orchestration.current, 'atlas');
+  assert.equal(session.ui.calls.status.at(-1), 'Atlas');
   const direct = await session.orchestration.switchTo('atlas');
-  assert.equal(direct.reason, 'retired');
+  assert.equal(direct.reason, 'same');
 
   const entriesBefore = entryAgents(session).length;
   await command.handler('nobody', session.ctx);
   assert.match(session.ui.calls.notify.at(-1).message, /알 수 없는 에이전트/);
-  assert.match(session.ui.calls.notify.at(-1).message, /Sisyphus, Hephaestus, Prometheus/);
+  assert.match(session.ui.calls.notify.at(-1).message, /Sisyphus, Hephaestus, Prometheus, Atlas/);
   assert.equal(entryAgents(session).length, entriesBefore);
+});
+
+test('an occupied editor stays untouched while /agent atlas updates the label', async t => {
+  const session = makeSession(t);
+  const owner = () => {};
+  session.ctx.ui.getEditorComponent = () => owner;
+  await session.start();
+  await session.commands.get('agent').handler('atlas', session.ctx);
+  assert.equal(session.ui.calls.editorSet, 0);
+  assert.equal(session.ui.calls.status.at(-1), 'Atlas');
+  assert.deepEqual(entryAgents(session), ['atlas']);
 });
 
 test('an /ulw-execute with no selectable plan asks Native for a plan and does not switch or execute', async t => {
@@ -792,6 +804,67 @@ test('a new explicit execution replaces a failed handoff record', async t => {
   assert.equal(session.ui.calls.hostSubmit.length, 1);
   assert.equal(await taskCall(session, 'task-2'), undefined);
 });
+
+for (const separator of [' ', '=']) {
+  test(`execute --agent${separator}atlas overrides the plan and forwards quoted flags once`, async t => {
+    const session = makeSession(t, { hostSubmitReenter: true });
+    const body = writePlan(session.sandbox, 'sample', 'Execution lead: hephaestus\nExecution rationale: test');
+    const hash = sha256Bytes(body).toUpperCase();
+    const flags = `--agent${separator}atlas --expected-plan-sha256${separator}${hash} --brief${separator}"C:/my brief.md"`;
+    await session.start();
+    await session.ui.editor.onSubmit(`/ulw-execute sam ${flags}`);
+    assert.deepEqual(entryAgents(session), ['atlas']);
+    assert.deepEqual(session.ui.calls.hostSubmit.map(call => call.text), [`/ulw-execute sample ${flags}`]);
+    assert.match((await taskCall(session)).reason, /read-required/);
+    await readPlan(session, planPath(session.sandbox, 'sample'), body);
+    assert.equal(await taskCall(session, 'after'), undefined);
+  });
+}
+
+for (const [scenario, args, reason] of [
+  ['invalid role', 'sample --agent prometheus', /--agent/],
+  ['zero plans', '--agent prometheus', /--agent/],
+  ['45001 bytes', 'sample', /읽지 못했어요/],
+  ['hash mismatch', `sample --expected-plan-sha256 ${'a'.repeat(64)}`, /--expected-plan-sha256/],
+  ['final drift', 'sample --expected-plan-sha256', /바뀌어/],
+  ['unknown', 'sample --unknown', /--unknown/],
+  ['duplicate', 'sample --agent atlas --agent=sisyphus', /--agent/],
+  ['missing value', 'sample --brief --light', /--brief/],
+  ['empty value', 'sample --brief=""', /--brief/],
+  ['bad hash', 'sample --expected-plan-sha256=abc', /--expected-plan-sha256/],
+  ['unclosed quote', 'sample --brief "unfinished', /따옴표/],
+]) {
+  test(`execute rejection preserves verified handoff: ${scenario}`, async t => {
+    const session = makeSession(t, {
+      beforeModel(model) {
+        if (scenario === 'final drift' && model.provider === 'sub') writePlan(session.sandbox, 'sample', 'changed');
+      },
+    });
+    const active = writePlan(session.sandbox, 'active', 'Execution lead: hephaestus\nExecution rationale: test');
+    const path = planPath(session.sandbox, 'active');
+    await session.start();
+    await session.ui.editor.onSubmit('/ulw-execute active');
+    await readPlan(session, path, active);
+    const before = session.orchestration.snapshot();
+    const sample = writePlan(session.sandbox, 'sample');
+    if (scenario === 'zero plans') session.ctx.cwd = session.sandbox.agentDir;
+    if (scenario === '45001 bytes') writeFileSync(planPath(session.sandbox, 'sample'), 'a'.repeat(45001));
+    const command = `/ulw-execute ${args}${scenario === 'final drift' ? ` ${sha256Bytes(sample)}` : ''}`;
+
+    await session.ui.editor.onSubmit(command);
+
+    const warning = session.ui.calls.notify.at(-1);
+    assert.equal(warning?.type, 'warning');
+    assert.match(warning.message, reason);
+    assert.deepEqual(session.ui.calls.hostSubmit.map(call => call.text), ['/ulw-execute active']);
+    assert.deepEqual(session.orchestration.snapshot(), before);
+    assert.deepEqual(entryAgents(session), ['hephaestus']);
+    assert.equal(await taskCall(session), undefined);
+    writeFileSync(path, `${active}changed`);
+    assert.match((await taskCall(session, 'drift')).reason, /plan-changed/);
+    t.diagnostic(`${command}: ${warning.message}; role=${before.agentId}; forwards=0; verified delegation allowed, drift blocked`);
+  });
+}
 
 test('a quoted option value with spaces is preserved', async t => {
   const session = makeSession(t);

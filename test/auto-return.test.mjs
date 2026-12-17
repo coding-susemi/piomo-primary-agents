@@ -69,11 +69,13 @@ function setup(t) {
   return { root, orchestration, start, tab, submissions, notices, handlers, get editor() { return editor; } };
 }
 
-test('Tab cycles Sisyphus and Hephaestus', async t => {
+test('Tab cycles Sisyphus, Hephaestus and Atlas', async t => {
   const s = setup(t);
   await s.start('resume');
   await s.tab();
   assert.equal(s.orchestration.current, 'hephaestus');
+  await s.tab();
+  assert.equal(s.orchestration.current, 'atlas');
   await s.tab();
   assert.equal(s.orchestration.current, 'sisyphus');
 });

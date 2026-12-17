@@ -1,9 +1,8 @@
 # piomo-primary-agents
 
-senpi(pi) TUI에서 Tab으로 Sisyphus와 Hephaestus를 전환하고, 승인된 계획의 실행 책임자에 따라 실행 역할을 고르는 확장입니다.
-Sisyphus, Hephaestus, Prometheus가 선택 가능한 세 역할이고, Atlas는 퇴역해 새로 선택할 수 없습니다.
+senpi(pi) TUI에서 실행 책임자 세 명(Sisyphus, Hephaestus, Atlas)과 계획 담당 Prometheus를 선택하는 확장입니다.
 
-- 입력창에서 Tab을 누르면 Sisyphus와 Hephaestus가 전환됩니다.
+- 입력창에서 Tab을 누르면 실행 책임자가 차례로 바뀝니다.
 - 입력창 아래에 지금 에이전트, 모델, 추론 단계를 한 줄로 보여 줍니다.
 - 에이전트마다 마지막으로 고른 모델을 기억합니다.
 - Prometheus는 이름과 모델 프리셋만 유지하고, 계획·검토·도구 권한은 Native 흐름을 따릅니다.
@@ -20,9 +19,9 @@ English: [README.md](README.md) · WinForms 스위처 보관 절차: [docs/winfo
 ### 카드 1. 에이전트 바꾸기: Tab
 
 **할 일:** 입력창에서 Tab을 누릅니다.
-**결과:** Sisyphus와 Hephaestus가 서로 전환됩니다. Prometheus에서는 Sisyphus로 돌아갑니다. Hephaestus를 쓸 수 없으면 Sisyphus를 유지하고 알립니다. `/agent`로 Sisyphus, Hephaestus, Prometheus를 선택할 수 있습니다. Atlas는 퇴역해 새로 선택할 수 없습니다.
+**결과:** Sisyphus → Hephaestus → Atlas → Sisyphus 순으로 바뀝니다. 사용할 수 없는 역할은 건너뜁니다. Prometheus에서는 Sisyphus부터 시작합니다. `/agent`로는 네 역할을 모두 선택할 수 있습니다.
 
-`/skill:ulw-plan` 요청은 역할을 바꾸지 않고 그대로 Native에 전달합니다. `/ulw-execute` 또는 `/skill:ulw-execute` 요청은 계획을 하나 고른 뒤 그 계획의 `Execution lead:` 역할로 전환하고, 역할·모델이 실제 세션에 적용된 것을 확인한 다음 같은 계획 이름으로 실행을 넘깁니다. 계획이 없으면 `/skill:ulw-plan` 안내문을 한 번 전달하며 실행으로 넘어가지 않습니다.
+`/skill:ulw-plan`은 Prometheus 핀을 적용한 뒤 Native에 전달하며, 핀을 쓸 수 없으면 중단합니다. `/ulw-execute` 또는 `/skill:ulw-execute`는 계획을 하나 고르고 실행 역할·모델을 실제 세션에서 확인한 뒤 실행을 넘깁니다. 계획이 없을 때 `/ulw-execute`만 입력하면 계획 작성 안내문을 한 번 전달하며 실행하지 않습니다.
 
 Tab이 **자동완성으로 남는** 경우가 있습니다.
 
@@ -44,7 +43,7 @@ Tab이 **자동완성으로 남는** 경우가 있습니다.
 ▌ Hephaestus  gpt-6.1-sol-fast · medium                Tab 전환
 ```
 
-- 막대와 이름은 에이전트 색입니다(Sisyphus 청록, Hephaestus 주황, Prometheus 보라).
+- 막대와 이름은 에이전트 색입니다(Sisyphus 청록, Hephaestus 주황, Atlas 초록, Prometheus 보라).
 - 이름 뒤는 모델 id와 추론 단계입니다.
 - 모델 뒤에 `(대기)`가 붙으면 모델 변경이 다음 턴에 적용된다는 뜻입니다.
 - 화면이 좁으면 오른쪽 `Tab 전환` 안내가 먼저 사라지고, 그다음 모델 id가 `…`로 줄어듭니다.
@@ -52,7 +51,7 @@ Tab이 **자동완성으로 남는** 경우가 있습니다.
 ### 카드 3. 이름으로 바꾸기: `/agent`
 
 **할 일:** `/agent`를 입력합니다. 이름을 바로 붙여도 됩니다(`/agent hephaestus`, 대소문자 무관).
-**결과:** 이름이 없으면 쓸 수 있는 에이전트 목록이 뜨고, 고르면 바뀝니다. `atlas`는 퇴역했다는 안내와 함께 거절합니다. 모르는 이름이면 "알 수 없는 에이전트예요"와 함께 쓸 수 있는 이름을 알려 줍니다.
+**결과:** 이름이 없으면 쓸 수 있는 에이전트 목록이 뜨고, 고르면 바뀝니다. `/agent atlas`로 Atlas를 직접 선택할 수도 있습니다. 모르는 이름이면 쓸 수 있는 이름을 알려 줍니다.
 
 ### 카드 4. 에이전트별 모델 기억
 
@@ -68,13 +67,15 @@ Tab이 **자동완성으로 남는** 경우가 있습니다.
 
 Windows 스위처에서 바꾼 값은 roster `rev`를 올리지 않아 기존 기억을 이기지 못합니다. 상황판에서 기억을 초기화하거나 핀을 바꾸세요. 사용할 수 없는 상위 후보는 모델명, 미등록·미인증 이유와 실제 대체 모델을 세션마다 한 번 알립니다. 파일 경고는 코드·파일마다 한 번 표시합니다. 레인에서 `opencode-go`를 쓸 수 있는 모델은 Muse뿐이며, 명시적으로 고른 기억·핀·메인은 이 제한을 받지 않습니다. 다른 제공자의 후보는 그대로 남습니다.
 
+기본 후보에는 Claude가 없습니다. Atlas와 Sisyphus의 `daily-normal`은 dori-google Gemini → chatgpt-subscription GPT → commandcode·routeway DeepSeek 순입니다. `daily-heavy`는 Gemini → GPT → commandcode DeepSeek, `geeky-normal`은 chatgpt-subscription → openai-opencodex의 GPT 순입니다. Atlas에 `opencode-go/deepseek-v4.1-flash:max`를 직접 고정하면 Muse 전용 레인 제한을 받지 않습니다.
+
 ### 카드 4-1. 계획에 실행 책임자 남기기
 
 **할 일:** Native 계획 작성(`/skill:ulw-plan`)을 부탁할 때 아래 문장을 함께 넣습니다.
 
-> 실행할 목표를 먼저 확인하고, 승인 요약에 시지푸스 또는 헤파이토스 총괄 한 명과 선택 이유를 제시하세요. 승인 후 완성본 TL;DR 끝에 `Execution lead: sisyphus` 또는 `Execution lead: hephaestus` 한 줄과 `Execution rationale: 이유` 한 줄을 기록하세요. 계획 작성과 검토가 끝나면 `/ulw-execute <slug>`로 실행하세요.
+> 실행 목표를 확인하고 승인 요약에 총괄 한 명과 선택 이유를 제시하세요. 승인 후 TL;DR 끝에 `Execution lead: sisyphus|hephaestus|atlas` 중 한 값과 `Execution rationale: 이유`를 각각 한 줄로 기록하세요. 계획 작성과 검토가 끝나면 `/ulw-execute <slug>`를 안내하세요.
 
-**결과:** 승인 요약과 계획 파일의 TL;DR에 같은 역할과 이유가 남습니다. 두 줄이 모두 없으면 `미지정`으로 보고 기존처럼 시지푸스가 이끕니다. 한 줄만 있거나, 역할이 `atlas`처럼 다르거나, 이유가 비어 있으면 무효로 보고 실행으로 넘기지 않습니다. 직접 `/skill:ulw-plan`을 호출해 책임자를 요청하지 않은 경우에는 두 줄이 없어도 됩니다.
+**결과:** 승인 요약과 계획 파일의 TL;DR에 같은 역할과 이유가 남습니다. 두 줄이 모두 없으면 시지푸스가 이끕니다. 한 줄만 있거나, 역할이 `prometheus`처럼 실행 담당이 아니거나, 이유가 비어 있으면 실행하지 않습니다.
 
 ### 카드 5. Prometheus는 프리셋만
 
@@ -85,14 +86,18 @@ Windows 스위처에서 바꾼 값은 roster `rev`를 올리지 않아 기존 �
 
 ### 카드 6. 실행 책임자와 인계 확인
 
-**할 일:** 없음. 알아 두기만 하면 됩니다.
+```
+/ulw-execute sample --agent atlas --expected-plan-sha256 <64자리-16진수> --brief "notes/my brief.md"
+```
+
+옵션은 계획 이름 앞뒤에 쓸 수 있으며 `--옵션=값`도 지원합니다. `--agent`는 유효한 계획의 선언보다 우선하고 `--brief` 경로는 Native에 전달됩니다. `--expected-plan-sha256`은 선택 시점과 전달 직전에 원본 파일 또는 분할 묶음 해시와 대조합니다. 각 파일은 링크가 아닌 일반 파일이어야 하며 최대 45,000바이트입니다. 검증 실패 시 이미 확인된 인계와 역할은 유지됩니다.
 **결과:**
 
-- `/ulw-execute <계획>`은 `.omo/plans/<계획>.md`의 TL;DR에 있는 `Execution lead: sisyphus|hephaestus`와 `Execution rationale:`을 읽습니다. 두 줄이 없으면 기존처럼 Sisyphus가 이끕니다. 한 줄만 있거나, 역할이 틀리거나, 이유가 비면 실행을 넘기지 않습니다.
-- 계획이 여러 개면 하나를 고르는 선택창이 뜹니다. 명시한 계획 이름을 찾지 못하면 다른 계획으로 대체하지 않습니다.
-- 실행을 넘기기 직전에 계획 바이트의 SHA-256을 기억하고, Native가 같은 계획을 실제 `read`로 읽어 같은 본문을 돌려줄 때만 첫 `task`/`workflow` 위임을 허용합니다. 읽기 전 위임, 다른 계획 읽기, 본문 불일치, 역할 변경, 계획 파일 변경은 위임을 막고 새 `/ulw-execute` 요청을 요구합니다.
+- `/ulw-execute <계획>`은 `.omo/plans/<계획>.md`의 TL;DR에 있는 `Execution lead: sisyphus|hephaestus|atlas`와 `Execution rationale:`을 읽습니다.
+- 명시한 이름을 찾지 못하면 다른 계획으로 대체하지 않습니다. 이름을 생략하면 세션의 Boulder를 우선 확인하며, 후보가 여러 개면 선택창이 뜹니다.
+- 첫 `task`/`workflow` 위임 전 Native가 분할 파일까지 모두 `read`로 읽어야 합니다. 같은 세션·역할·모델에서 확인한 동일한 계획은 다시 읽지 않아도 됩니다. 읽기가 부족하면 마저 읽고 재시도할 수 있지만, 본문이나 역할이 바뀌면 새 실행 요청이 필요합니다.
 - 같은 세션에서 실행 요청을 처리하는 동안 들어온 두 번째 실행 입력은 안내만 하고 넘기지 않습니다.
-- Atlas는 퇴역했습니다. 기존 세션은 work ID·체크포인트를 그대로 두고 Sisyphus로 이어가며, `/agent atlas`는 거절합니다.
+- Atlas 세션은 Atlas로 재개됩니다. 별도 프롬프트나 쓰기 잠금이 없으며 작업 완료 시 다른 역할로 자동 복귀하지 않습니다.
 
 ---
 
@@ -138,7 +143,7 @@ npm test
 **확인할 것:**
 1. 커서 앞 단어가 경로처럼 생겼는지 봅니다(`/`, `.`, `~`, `@`로 시작하거나 `/`, `\`를 품은 단어). 그렇다면 Tab은 완성입니다. 띄어쓰기 한 칸 뒤에 다시 누르세요.
 2. 응답 중인지 봅니다. 끝난 뒤에 다시 누르세요.
-3. 라벨이 아예 안 보이면 다른 확장이 입력창(editor)을 가져간 상태입니다. 그 확장을 끄거나 `/agent`로 바꾸세요.
+3. 다른 확장이 입력창을 사용하면 라벨만 표시되고 Tab 전환과 제출 시 역할 선택은 동작하지 않습니다. 그 확장을 끄거나 `/agent`로 바꾸세요.
 
 ### 카드 11. Hephaestus가 안 보이거나 건너뜀
 

@@ -28,11 +28,11 @@ import { isPrimaryMain } from './gate.mjs';
 import {
   createGateMirror, INTERACTIVE_SOURCE, isUlwExecute, isUlwExecuteSkillPath,
 } from './gate-mirror.mjs';
-import { resolveExecutionLead, selectExecutionPlan } from './execution-plan.mjs';
-import { hasPhaseMap, readPlanBundle } from './plan-bundle.mjs';
+import { LEAD_ROLES, resolveExecutionLead, selectExecutionPlan } from './execution-plan.mjs';
+import { readPlanBundle } from './plan-bundle.mjs';
 import {
   beginRead, completeRead, createPlanHandoff, delegationVerdict, handoffBlockReason,
-  matchReceipt, normalizeText, rememberReceipt, seedVerifiedFromReceipt, sha256Bytes,
+  matchReceipt, normalizeText, rememberReceipt, seedVerifiedFromReceipt,
 } from './plan-handoff.mjs';
 import { realpathNearestAncestor, verdict } from './policy.mjs';
 import { applyOverlay } from './prompt.mjs';
@@ -46,14 +46,16 @@ export const ADAPTER_MISSING_NOTICE = '실행 뒤 계획 검토 허용을 확인
 export const STREAMING_EXECUTE_NOTICE = '응답이 끝난 뒤 Enter를 다시 누르면 실행으로 넘어가요';
 export const SUBMIT_LOCKED_NOTICE = '같은 세션의 실행 요청을 처리 중이에요. 끝난 뒤 다시 보내 주세요.';
 export const EXECUTE_PICKER_TITLE = '실행할 계획 선택';
-export const PLAN_BOOTSTRAP_TEXT = '/skill:ulw-plan 실행할 목표를 먼저 확인하고, 승인 요약에 시지푸스 또는 헤파이토스 총괄 한 명과 선택 이유를 제시하세요. 승인 후 완성본 TL;DR 끝에 Execution lead: sisyphus|hephaestus 중 한 값과 Execution rationale: 이유를 각각 한 줄로 기록하세요. 계획 작성 및 검토가 끝나면 /ulw-execute <slug> 명령을 안내하세요.';
+export const PLAN_BOOTSTRAP_TEXT = `/skill:ulw-plan 실행할 목표를 먼저 확인하고, 승인 요약에 실행 총괄 한 명과 선택 이유를 제시하세요. 승인 후 완성본 TL;DR 끝에 Execution lead: ${LEAD_ROLES.join('|')} 중 한 값과 Execution rationale: 이유를 각각 한 줄로 기록하세요. 계획 작성 및 검토가 끝나면 /ulw-execute <slug> 명령을 안내하세요.`;
 
 // Options whose next token is a value, not the plan name.
 const EXECUTE_VALUE_OPTIONS = new Set([
   '--worktree', '--model', '--out', '--session', '--plan', '--cwd', '--repo', '--branch',
+  '--agent', '--expected-plan-sha256', '--brief',
 ]);
+const EXECUTE_SWITCHES = new Set(['--light', '--make-pr']);
 
-const RING = Object.freeze(['sisyphus', 'hephaestus']);
+const RING = LEAD_ROLES;
 const DEFAULT_SESSION_ID = 'default';
 
 const REASON_TEXT = {
@@ -667,7 +669,7 @@ export function createOrchestrator(pi, options = {}) {
         };
       }
     } else {
-      if (destination === current) return { switched: false, reason: 'same' };
+      if (destination === current && !switchOptions.execution) return { switched: false, reason: 'same' };
 
       const availability = computeAvailability();
       resolved = availability[destination];
@@ -701,6 +703,31 @@ export function createOrchestrator(pi, options = {}) {
         notify(ctxRef, unavailableNotice(destination, resolved.reason), 'warning');
         return { switched: false, reason: 'unavailable' };
       }
+    }
+
+    const execution = switchOptions.execution;
+    if (execution) {
+      const previous = ctxRef.model;
+      const thinking = ctxRef.thinkingLevel;
+      if (!await applySessionModel(resolved, ctxRef)) return { switched: false, reason: 'model-switch-failed' };
+      // Commit identity only after both the live model and the last disk read
+      // pass. A rejected replacement must not invalidate the prior read.
+      const final = planPath(execution.cwd, execution.slug);
+      const changed = !final || final.path !== execution.plan.path || final.sha256 !== execution.plan.sha256
+        || (execution.expected && final.sha256 !== execution.expected);
+      if (changed || !liveMatches(resolved.provider, resolved.modelId)
+        || (resolved.thinking !== null && ctxRef.thinkingLevel !== resolved.thinking)) {
+        if (previous && await pi.setSessionModel(previous) === false) {
+          notify(ctxRef, '이전 세션 모델을 복원하지 못했어요.', 'warning');
+        }
+        if (ctxRef.thinkingLevel !== thinking) await setSessionThinking(thinking);
+        return { switched: false, reason: changed ? 'plan-changed' : 'model-switch-failed' };
+      }
+      pendingModel = null;
+      if (current !== destination) appendIdentity(pi, destination);
+      current = destination;
+      refresh();
+      return { switched: true, resolved, final };
     }
 
     const model = findModel(ctxRef, resolved.provider, resolved.modelId);
@@ -749,10 +776,6 @@ export function createOrchestrator(pi, options = {}) {
       return Promise.resolve({ switched: false, reason: 'unknown-agent' });
     }
     if (!active) return Promise.resolve({ switched: false, reason: 'inactive' });
-    if (targetId === 'atlas') {
-      notify(ctxRef, 'Atlas는 퇴역했어요. 새 선택은 지원하지 않아요.', 'warning');
-      return Promise.resolve({ switched: false, reason: 'retired' });
-    }
 
     switching += 1;
     const run = chain.then(
@@ -856,16 +879,17 @@ export function createOrchestrator(pi, options = {}) {
     const tokens = [];
     let current = '';
     let quote = null;
-    for (const char of text) {
+    let start = 0;
+    for (let index = 0; index <= text.length; index += 1) {
+      const char = text[index] ?? ' ';
       if (quote) {
         if (char === quote) quote = null;
         else current += char;
         continue;
       }
       if (char === '"' || char === "'") {
-        // A quote starts a value only at the beginning of a token; an
-        // apostrophe inside a Windows path (C:/O'Neil) is literal.
-        if (current.length === 0) {
+        // Preserve apostrophes inside paths such as C:/O'Neil.
+        if (index === start || /^--[\w-]+=$/.test(current)) {
           quote = char;
           continue;
         }
@@ -873,16 +897,16 @@ export function createOrchestrator(pi, options = {}) {
         continue;
       }
       if (/\s/.test(char)) {
-        if (current.length > 0) {
-          tokens.push(current);
+        if (index > start) {
+          tokens.push({ value: current, raw: text.slice(start, index) });
           current = '';
         }
+        start = index + 1;
         continue;
       }
       current += char;
     }
-    if (current.length > 0) tokens.push(current);
-    return tokens;
+    return quote ? null : tokens;
   }
 
   function quoteCommandArg(token) {
@@ -894,22 +918,39 @@ export function createOrchestrator(pi, options = {}) {
       .find(prefix => text === prefix || text.startsWith(`${prefix} `));
     if (!command) return null;
     const rest = text.slice(command.length).trim();
-    const tokens = rest.length === 0 ? [] : splitCommandArgs(rest);
+    const tokens = splitCommandArgs(rest);
+    if (!tokens) return { error: '닫히지 않은 따옴표가 있어요.' };
+    const options = new Map();
     let nameIndex = -1;
     for (let index = 0; index < tokens.length; index += 1) {
-      const token = tokens[index];
-      if (token.startsWith('-')) {
-        if (EXECUTE_VALUE_OPTIONS.has(token) && index + 1 < tokens.length
-          && !tokens[index + 1].startsWith('-')) {
-          index += 1;
-        }
+      const token = tokens[index].value;
+      if (!token.startsWith('-')) {
+        if (!token.trim() || nameIndex !== -1) return { error: '계획 이름을 하나만 지정하세요.' };
+        nameIndex = index;
         continue;
       }
-      nameIndex = index;
-      break;
+      const equals = token.indexOf('=');
+      const flag = equals < 0 ? token : token.slice(0, equals);
+      if (options.has(flag)) return { error: `중복 옵션: ${flag}` };
+      if (EXECUTE_SWITCHES.has(token)) {
+        options.set(flag, true);
+        continue;
+      }
+      if (!EXECUTE_VALUE_OPTIONS.has(flag)) return { error: `잘못된 옵션: ${flag}` };
+      const value = equals < 0 ? tokens[++index]?.value : token.slice(equals + 1);
+      if (!value?.trim() || value.startsWith('-')) return { error: `옵션 값이 필요해요: ${flag}` };
+      if (flag === '--agent' && !LEAD_ROLES.includes(value)) {
+        return { error: `--agent: ${LEAD_ROLES.join('|')} 중 하나를 선택하세요.` };
+      }
+      if (flag === '--expected-plan-sha256' && !/^[a-f0-9]{64}$/i.test(value)) {
+        return { error: '--expected-plan-sha256: 64자리 16진수가 필요해요.' };
+      }
+      options.set(flag, value);
     }
-    const name = nameIndex === -1 ? null : tokens[nameIndex];
-    return { command, name, nameIndex, tokens };
+    return {
+      command, name: tokens[nameIndex]?.value, nameIndex, tokens: tokens.map(token => token.raw),
+      agent: options.get('--agent'), expected: options.get('--expected-plan-sha256')?.toLowerCase(),
+    };
   }
 
   function planPath(cwd, slug) {
@@ -923,11 +964,8 @@ export function createOrchestrator(pi, options = {}) {
   }
 
   function readExecutionPlan(raw, path) {
-    const bytes = readFileSync(raw);
-    const text = normalizeText(bytes.toString('utf8'));
-    if (phaseFile(basename(raw), text)) return null;
-    if (!hasPhaseMap(raw, text)) return { path, text, sha256: sha256Bytes(bytes) };
     const bundle = readPlanBundle(raw);
+    const text = normalizeText(bundle.files.length ? readFileSync(raw, 'utf8') : bundle.source.toString('utf8'));
     return { path, text, sha256: bundle.sha256, members: bundle.files.map(file => ({
       path: file.path, text: file.content.toString('utf8'), sha256: file.sha256,
     })) };
@@ -1127,9 +1165,15 @@ export function createOrchestrator(pi, options = {}) {
         hostSubmit?.(original, details);
         return;
       }
-      // A new explicit execution replaces any previous handoff record, even if
-      // this attempt later fails selection or validation.
-      pendingHandoff = null;
+      // Only completed evidence survives a rejected replacement, including
+      // a delegation already admitted but still awaiting its result.
+      if (pendingHandoff && ![pendingHandoff, ...pendingHandoff.members]
+        .every(document => ['verified', 'admitted'].includes(document.status))) pendingHandoff = null;
+      if (parsed.error) {
+        notify(ctx, parsed.error, 'warning');
+        editor?.setText?.(original);
+        return;
+      }
       const cwd = ctx?.cwd ?? process.cwd();
       const boulder = boulderPlans(cwd, sessionKey());
       const selection = selectExecutionPlan({
@@ -1139,6 +1183,11 @@ export function createOrchestrator(pi, options = {}) {
         availablePlans: planSlugs(cwd),
       });
       if (selection.kind === 'new') {
+        if (parsed.expected) {
+          notify(ctx, '--expected-plan-sha256: 확인할 계획이 없어요.', 'warning');
+          editor?.setText?.(original);
+          return;
+        }
         // No selectable plan: hand the Native plan bootstrap the literal request once.
         editor?.setText?.(PLAN_BOOTSTRAP_TEXT);
         forwardToHost(hostSubmit, PLAN_BOOTSTRAP_TEXT, details);
@@ -1166,55 +1215,37 @@ export function createOrchestrator(pi, options = {}) {
         editor?.setText?.(original);
         return;
       }
+      if (parsed.expected && plan.sha256 !== parsed.expected) {
+        notify(ctx, '--expected-plan-sha256: 계획 해시가 일치하지 않아요.', 'warning');
+        editor?.setText?.(original);
+        return;
+      }
       const lead = resolveExecutionLead(plan.text);
       if (!lead.ok) {
         notify(ctx, `계획의 실행 책임자 선언이 무효예요(${lead.reason}). 실행하지 않았어요.`, 'warning');
         editor?.setText?.(original);
         return;
       }
-      const resolved = computeAvailability()[lead.lead];
-      if (!resolved || resolved.unavailable) {
-        notify(ctx, `${DISPLAY[lead.lead]} 역할의 모델을 사용할 수 없어 실행을 넘기지 않았어요.`, 'warning');
+      const role = parsed.agent ?? lead.lead;
+      const switched = await switchTo(role, {
+        source: 'submit', execution: { cwd, slug, plan, expected: parsed.expected },
+      });
+      if (!switched.switched) {
+        const notice = switched.reason === 'plan-changed'
+          ? '계획 파일이 실행 직전에 바뀌어 실행을 넘기지 않았어요. 새 /ulw-execute 요청으로 다시 확인하세요.'
+          : `${DISPLAY[role]} 역할의 모델을 사용할 수 없어 실행을 넘기지 않았어요.`;
+        notify(ctx, notice, 'warning');
         editor?.setText?.(original);
         return;
       }
-      const switched = await switchTo(lead.lead, { source: 'submit' });
-      if ((!switched.switched && switched.reason !== 'same') || switched.pending
-        || switched.modelApplied === false) {
-        notify(ctx, `${DISPLAY[lead.lead]} 역할·모델을 적용하지 못해 실행을 넘기지 않았어요.`, 'warning');
-        editor?.setText?.(original);
-        return;
-      }
-      if (switched.reason === 'same') {
-        // The role already matches; still make sure the live model and thinking
-        // are the ones this role resolves to before handing the plan over.
-        const applied = await applySessionModel(resolved, ctx);
-        if (!applied) {
-          notify(ctx, `${DISPLAY[lead.lead]} 역할·모델을 적용하지 못해 실행을 넘기지 않았어요.`, 'warning');
-          editor?.setText?.(original);
-          return;
-        }
-      }
-      if (current !== lead.lead
-        || !liveMatches(resolved.provider, resolved.modelId)
-        || (typeof resolved.thinking === 'string' && ctx.thinkingLevel !== resolved.thinking)) {
-        notify(ctx, '역할·모델이 실제 세션에 적용되지 않아 실행을 넘기지 않았어요.', 'warning');
-        editor?.setText?.(original);
-        return;
-      }
-      const final = planPath(cwd, slug);
-      if (!final || final.sha256 !== plan.sha256 || final.path !== plan.path) {
-        notify(ctx, '계획 파일이 실행 직전에 바뀌어 실행을 넘기지 않았어요. 새 /ulw-execute 요청으로 다시 확인하세요.', 'warning');
-        editor?.setText?.(original);
-        return;
-      }
+      const { resolved, final } = switched;
       const handoff = createPlanHandoff({
         sessionId: sessionKey(),
         path: final.path,
         text: final.text,
         sha256: final.sha256,
         members: final.members,
-        role: lead.lead,
+        role,
         provider: resolved.provider,
         modelId: resolved.modelId,
         thinking: typeof resolved.thinking === 'string' ? resolved.thinking : ctx.thinkingLevel,
@@ -1224,9 +1255,9 @@ export function createOrchestrator(pi, options = {}) {
       seedVerifiedFromReceipt(handoff, matchReceipt(planReceipts, handoff));
       pendingHandoff = handoff;
       const forwarded = parsed.tokens.slice();
-      if (parsed.nameIndex === -1) forwarded.unshift(slug);
-      else forwarded[parsed.nameIndex] = slug;
-      const command = `${parsed.command} ${forwarded.map(quoteCommandArg).join(' ')}`;
+      if (parsed.nameIndex === -1) forwarded.unshift(quoteCommandArg(slug));
+      else forwarded[parsed.nameIndex] = quoteCommandArg(slug);
+      const command = `${parsed.command} ${forwarded.join(' ')}`;
       editor?.setText?.(command);
       forwardToHost(hostSubmit, command, details);
       editor?.setText?.('');
@@ -1262,16 +1293,6 @@ export function createOrchestrator(pi, options = {}) {
     if (epoch !== sessionEpoch || !active) return;
     const reason = event?.reason;
     current = reason === 'new' ? 'sisyphus' : restoreAgentId(branch);
-    if (current === 'atlas') {
-      // Atlas is retired from new selection. A resumed legacy session keeps its
-      // work IDs and checkpoints; the role moves to the legacy default.
-      current = 'sisyphus';
-      try {
-        appendIdentity(pi, 'sisyphus');
-      } catch {
-        // A host without appendEntry still gets the in-memory migration.
-      }
-    }
     submitLock = false;
     pendingHandoff = null;
     cursor = initialCursor(current);
@@ -1427,11 +1448,6 @@ export function createOrchestrator(pi, options = {}) {
           if (choice === undefined || choice === null) return;
           const picked = SELECTABLE_AGENT_IDS.find(agentId => agentId === choice || DISPLAY[agentId] === choice);
           if (picked) await switchTo(picked, { source: 'command' });
-          return;
-        }
-
-        if (argument.toLowerCase() === 'atlas' || argument.toLowerCase() === DISPLAY.atlas.toLowerCase()) {
-          notify(ctx, 'Atlas는 퇴역했어요. 새 선택은 지원하지 않아요.', 'warning');
           return;
         }
 

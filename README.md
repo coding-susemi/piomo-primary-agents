@@ -1,16 +1,16 @@
 # piomo-primary-agents
 
-> **한국어 요약:** senpi TUI에서 Tab으로 Sisyphus와 Hephaestus를 전환하고, 승인된 계획의 실행 책임자에 따라 실행 역할을 고르는 확장입니다. 자세한 설명서는 [README.ko.md](README.ko.md)에 있습니다.
+> **한국어 요약:** senpi TUI에서 Tab으로 Sisyphus, Hephaestus, Atlas를 전환하고 Prometheus로 계획을 세웁니다. 자세한 설명서는 [README.ko.md](README.ko.md)에 있습니다.
 
-A senpi (pi) extension for three selectable primary agents. Tab toggles Sisyphus and Hephaestus; `/ulw-execute` applies the execution lead declared in the approved plan. Atlas is retired from new selection. It acts only in the main TUI session.
+A senpi (pi) extension for three execution leads and one planner. It acts only in the main TUI session.
 
 The Korean README is the main guide. This page is the short English version.
 
 ## Use
 
-**Switch with Tab.** Tab toggles Sisyphus and Hephaestus. From Prometheus it returns to Sisyphus. If Hephaestus is unavailable, Sisyphus stays active and a notice appears. `/agent` can select Sisyphus, Hephaestus or Prometheus; `/agent atlas` is refused because Atlas is retired.
+**Switch with Tab.** Tab cycles Sisyphus → Hephaestus → Atlas → Sisyphus, skipping unavailable leads. From Prometheus it starts at Sisyphus. `/agent` also lets you select the planner, Prometheus.
 
-`/skill:ulw-plan` no longer switches roles: the request goes straight to the Native skill. `/ulw-execute` or `/skill:ulw-execute` selects one plan, reads its `Execution lead:` field, applies that role and model, verifies the live session, and only then forwards the same plan name to the Native execution skill. With no selectable plan it forwards the Native `/skill:ulw-plan` bootstrap request once and executes nothing.
+`/skill:ulw-plan` applies the Prometheus pin before forwarding. Without a usable pin it stops. `/ulw-execute` or `/skill:ulw-execute` selects one plan and verifies its lead and live model before forwarding. With no plans, bare `/ulw-execute` requests a Native plan once and executes nothing.
 
 Tab stays a completion key when:
 - the autocomplete list is open;
@@ -33,9 +33,19 @@ The Windows switcher does not bump roster `rev`, so changes made there cannot ov
 
 **Prometheus is preset-only.** Prometheus keeps its display name and provider/model/thinking preset. It has no prompt overlay, no PiOMO tool policy and no input rewrite; plain text is sent unchanged, and `/skill:ulw-plan` is the way to start a plan. With the recorded `plan-review-unlock` policy, review remains available after execution and another execution does not relock it. Explicit owner requests and actual plan artifacts remain required. The optional gate adapter is only needed for the earlier execution-locking policy and is not installed automatically. Install, removal, rollback and the omo-update routine (Korean): [docs/gate-adapter.ko.md](docs/gate-adapter.ko.md).
 
-**Execution handoff.** `/ulw-execute <plan>` reads `Execution lead: sisyphus|hephaestus` and `Execution rationale:` from the plan's TL;DR. Missing fields keep the legacy Sisyphus default; a single field, an unknown role or an empty reason blocks execution. Multiple plans open one selection question, and an explicit name that does not exist never falls through to another plan. Immediately before forwarding, the router stores the plan's normalized path, SHA-256 and body; the first `task`/`workflow` delegation is allowed only after the Native skill's own `read` returns those exact bytes. A missing read, a different plan read, a changed body, a changed role/model or a changed plan file blocks the delegation and requires a new explicit execution. A second execute submission while one is being routed is consumed with a notice.
+**Built-in fallback chains** contain no Claude models. Sisyphus and Atlas use `daily-normal` (dori-google Gemini → chatgpt-subscription GPT → commandcode then routeway DeepSeek). Prometheus uses `daily-heavy` (Gemini → GPT → commandcode DeepSeek); Hephaestus uses `geeky-normal` (chatgpt-subscription then openai-opencodex GPT). An explicit Atlas pin such as `opencode-go/deepseek-v4.1-flash:max` bypasses the Muse-only lane rule.
 
-**Atlas retirement.** New Atlas selection, its prompt and its return-on-completion behavior are gone. A resumed legacy Atlas session keeps its work IDs and checkpoints and continues as Sisyphus; `/agent atlas` is refused.
+**Execution handoff.** The plan's TL;DR declares `Execution lead: sisyphus|hephaestus|atlas` and `Execution rationale:`. Omitting both defaults to Sisyphus. A partial or invalid declaration blocks execution. An explicit name never falls back to another plan; otherwise a session Boulder can select the plan before the picker opens.
+
+```
+/ulw-execute sample --agent atlas --expected-plan-sha256 <64-hex> --brief "notes/my brief.md"
+```
+
+Options can precede or follow the slug and accept `--flag=value`. `--agent` overrides a valid lead; Prometheus cannot execute. `--brief` passes the path to Native. The SHA-256 must match the raw file or split bundle at selection and again before forwarding. Each plan file must be regular, unlinked from other names, and at most 45,000 bytes. Rejected options or validation failures leave a verified handoff in place.
+
+Native must read the entire plan, including phases, before the first `task`/`workflow`. An unchanged plan verified under the same session and role/model can reuse its receipt. A missing read can be completed and retried; changed bytes or identity require a new execution. Concurrent execute submissions are blocked.
+
+**Atlas** resumes as Atlas. It adds no prompt overlay or write lock and never switches back automatically on completion.
 
 ## Install and uninstall
 
@@ -63,7 +73,7 @@ Expect every test to pass with `# fail 0` at the end.
 
 ## Troubleshooting
 
-- **Tab doesn't switch.** The token before the cursor looks like a path, a response is streaming, or another extension owns the editor (then the label is missing too). Type a space and retry, wait, or use `/agent`.
+- **Tab doesn't switch.** The token before the cursor looks like a path, a response is streaming, or another extension owns the editor (label only, no submit routing). Type a space and retry, wait, or use `/agent`.
 - **Hephaestus is missing or skipped.** Hephaestus uses GPT models only. Log in to a ChatGPT subscription (or OpenAI) account in senpi and start a new session.
 
 ## What was verified, and what wasn't

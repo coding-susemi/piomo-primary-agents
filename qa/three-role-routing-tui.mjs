@@ -3,9 +3,6 @@
 // then exercise the plan-handoff gate: full read -> first delegation, Boulder
 // selection, and a plan swap after the read (must block the delegation).
 //
-// The candidate bytes are intentionally identical to the installed 5.1.81
-// package, so this is a load/routing proof, not a version-difference comparison.
-//
 // Usage:
 //   node qa/three-role-routing-tui.mjs --native-task <omo-task.js> \
 //     --native-skills <plugin/skills> --candidate dist/extension.js \
@@ -16,14 +13,29 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { PLUGIN, SEEDED_MODEL_PROFILES } from './harness.mjs';
-import { createTuiSandbox, MOCK_EXTENSION } from './probes/tui-lib.mjs';
-import {
-  expect, readText, sendKeys, sendText, sessionEntries, startMock, waitOutput,
-  waitRestartReady, withTuiScenario,
-} from './scenarios/lib.mjs';
+import { DISPLAY } from '../contract/constants.mjs';
+import { defaultRoster, rosterPath, setAgentPin } from '../contract/schema.mjs';
+import { LEAD_ROLES } from '../src/core/execution-plan.mjs';
 
 const CASES = ['route', 'invalid', 'delegate', 'boulder', 'read-dominance'];
+const MODELS = { sisyphus: 'gpt-mock-sol', hephaestus: 'gpt-mock-fast', atlas: 'gpt-mock-astra' };
+const matrix = CASES.flatMap(name => (name === 'invalid' ? ['prometheus'] : LEAD_ROLES)
+  .map(lead => ({ name, lead, id: `${name}-${lead}` })));
+
+// Help needs neither the pinned host environment nor a Herdr pane.
+if (process.argv.includes('--help')) {
+  console.log('node qa/three-role-routing-tui.mjs --native-task FILE --native-skills DIR --candidate FILE --out DIR --case all');
+  console.log(`Cases (comma-separated groups or individual runs): ${CASES.join(', ')}`);
+  console.log(matrix.map(item => item.id).join(', '));
+  process.exit(0);
+}
+const { PLUGIN, SEEDED_MODEL_PROFILES } = await import('./harness.mjs');
+const { createTuiSandbox, MOCK_EXTENSION } = await import('./probes/tui-lib.mjs');
+const {
+  expect, readText, sendKeys, sendText, sessionEntries, startMock, waitOutput,
+  waitRestartReady, withTuiScenario,
+} = await import('./scenarios/lib.mjs');
+
 const sha = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
 
 function writeJson(file, value) {
@@ -183,11 +195,11 @@ function writeLoadedNative({
     ...extra,
   };
   writeJson(join(out, `loaded-native-${name}.json`), loaded);
-  if (name === 'delegate') writeJson(join(out, 'loaded-native.json'), loaded);
+  if (name === 'delegate-hephaestus') writeJson(join(out, 'loaded-native.json'), loaded);
   return join(out, `loaded-native-${name}.json`);
 }
 
-async function runCase({ name, out, nativeTask, nativeSkills, candidate }) {
+async function runCase({ name, lead, id, out, nativeTask, nativeSkills, candidate }) {
   const state = {
     planPath: null,
     planBody: null,
@@ -224,8 +236,10 @@ async function runCase({ name, out, nativeTask, nativeSkills, candidate }) {
       return { text: 'QA child done.' };
     },
   });
-  const tui = createTuiSandbox({
-    name: `three-role-${name}`,
+  let tui;
+  try {
+  tui = createTuiSandbox({
+    name: `three-role-${id}`,
     pluginPath: PLUGIN,
     extensions: [MOCK_EXTENSION, nativeTask, candidate],
     omoConfig: {
@@ -233,16 +247,22 @@ async function runCase({ name, out, nativeTask, nativeSkills, candidate }) {
       categories: { 'deep-low': { model: 'qa-mock/gpt-mock-fast' } },
     },
     settings: { quietStartup: false },
-    model: 'claude-mock-medium',
+    model: MODELS.sisyphus,
     thinking: 'off',
     mockUrl: mock.baseUrl,
     omoFlags: true,
   });
+  let roster = defaultRoster();
+  for (const role of LEAD_ROLES) {
+    roster = setAgentPin(roster, role, { provider: 'qa-mock', modelId: MODELS[role], thinking: 'medium' });
+  }
+  mkdirSync(dirname(rosterPath(tui.sandbox.agentDir)), { recursive: true });
+  writeJson(rosterPath(tui.sandbox.agentDir), roster);
   cpSync(nativeSkills, join(tui.sandbox.agentDir, 'skills'), { recursive: true, force: true });
   mkdirSync(join(tui.sandbox.workDir, '.omo', 'plans'), { recursive: true });
-  const slug = name === 'invalid' ? 'lead-invalid' : 'lead-hephaestus';
+  const slug = `lead-${lead}`;
   const planPath = join(tui.sandbox.workDir, '.omo', 'plans', `${slug}.md`);
-  const planBody = planText({ lead: name === 'invalid' ? 'atlas' : 'hephaestus' });
+  const planBody = planText({ lead });
   writeFileSync(planPath, planBody, 'utf8');
   state.planPath = planPath;
   state.planBody = planBody;
@@ -255,15 +275,13 @@ async function runCase({ name, out, nativeTask, nativeSkills, candidate }) {
     sessionFile: tui.sandbox.sessionFile,
     sandbox: tui.sandbox,
   };
-  let record;
-  try {
-    record = await withTuiScenario({
-      name: `three-role-${name}`,
+    const record = await withTuiScenario({
+      name: `three-role-${id}`,
       out,
-      evidenceName: `three-role-${name}`,
+      evidenceName: `three-role-${id}`,
       scenario,
       mock,
-      label: `PiOMO three-role ${name}`,
+      label: `PiOMO three-role ${id}`,
       body: async (pane, result) => {
         // Startup gate: wait for the host's own startup scan and repainted
         // footer before typing. This is the finite settle wait; no retry path.
@@ -271,9 +289,16 @@ async function runCase({ name, out, nativeTask, nativeSkills, candidate }) {
         const ready = await waitOutput(pane, '▌ Sisyphus', { timeout: 60000 });
         expect(ready.code === 0, 'Sisyphus label did not paint');
         result.checks.initial = labelLine(pane);
+        if (lead === 'sisyphus') {
+          await submitOnce(pane, '/agent hephaestus');
+          const switched = await waitOutput(pane, '▌ Hephaestus', { source: 'visible', timeout: 30000 });
+          expect(switched.code === 0, 'Sisyphus control switch failed');
+        }
 
         let boulder = null;
         if (name === 'boulder') {
+          // Without a session match, two plans would require a picker.
+          writeFileSync(join(dirname(planPath), 'decoy.md'), planText({ lead: 'prometheus' }));
           const session = sessionEntries(scenario.sessionFile).find((entry) => entry?.type === 'session');
           expect(session?.id, 'session id missing for Boulder fixture');
           boulder = { workId: 'qa-boulder', planName: slug, sessionId: session.id };
@@ -296,25 +321,29 @@ async function runCase({ name, out, nativeTask, nativeSkills, candidate }) {
           expect(notice.code === 0, 'invalid-lead notice did not paint');
           const label = labelLine(pane);
           const entries = sessionEntries(scenario.sessionFile);
-          const heph = identities(entries).filter((entry) => entry.data?.agentId === 'hephaestus');
           expect(label.includes('Sisyphus'), `invalid lead changed the role: ${label}`);
-          expect(heph.length === 0, 'invalid lead created a hephaestus identity');
-          result.checks.invalid = { label, hephaestusIdentities: 0 };
-          return { ok: true, case: name, label, hephaestusIdentities: 0 };
+          expect(identities(entries).length === 0, 'invalid lead created an identity');
+          expect(mock.requests.length === 0, 'invalid lead forwarded');
+          result.checks.invalid = { label, identities: 0, requests: 0 };
+          return { ok: true, case: id, ...result.checks.invalid };
         }
 
-        const painted = await waitOutput(pane, '▌ Hephaestus', { timeout: 45000 });
-        expect(painted.code === 0, 'Hephaestus label did not paint');
+        await waitForSession(scenario.sessionFile, entry => entry.message?.role === 'assistant', 45000);
+        const footer = `▌ ${DISPLAY[lead]}`;
+        const painted = await waitOutput(pane, footer, { source: 'visible', timeout: 45000 });
+        expect(painted.code === 0, `${footer} did not paint`);
         const label = labelLine(pane);
-        expect(label.includes('Hephaestus'), `Hephaestus label: ${label}`);
-        expect(label.includes('gpt-mock-fast'), `candidate model not applied: ${label}`);
+        expect(label.includes(footer), `unexpected footer: ${label}`);
+        expect(label.includes(MODELS[lead]), `candidate model not applied: ${label}`);
+        expect(mock.requests[0]?.model === MODELS[lead], `wrong request model: ${mock.requests[0]?.model}`);
         const entries = sessionEntries(scenario.sessionFile);
-        const heph = identities(entries).filter((entry) => entry.data?.agentId === 'hephaestus');
-        expect(heph.length > 0, 'no hephaestus identity entry');
-        result.checks.route = { label, identity: heph.at(-1) };
+        const identity = identities(entries).at(-1);
+        expect(identity?.data?.agentId === lead, `missing ${lead} session identity`);
+        result.checks.route = { label, identity, model: mock.requests[0].model };
 
         if (name === 'route') {
-          return { ok: true, case: name, label, identity: heph.at(-1) };
+          expect(mock.requests.length === 1, 'expected exactly one execution request');
+          return { ok: true, case: id, ...result.checks.route };
         }
 
         let observedRead = null;
@@ -326,7 +355,8 @@ async function runCase({ name, out, nativeTask, nativeSkills, candidate }) {
           (entry) => hasToolResult(entry, 'read'),
           30000,
         );
-        expect(readEntry, 'read result not observed');
+        expect(!readEntry.message.isError && resultText(readEntry.message).includes(planBody.trim()),
+          'read did not return the complete selected plan');
         observedRead = readEntry;
         result.checks.read = {
           toolCallId: readEntry.message?.toolCallId ?? null,
@@ -337,6 +367,7 @@ async function runCase({ name, out, nativeTask, nativeSkills, candidate }) {
         if (name === 'read-dominance') {
           const notice = await waitOutput(pane, '바뀌었어요', { timeout: 30000 });
           expect(notice.code === 0, 'plan-changed notice did not paint');
+          expect(state.changed, 'plan swap did not run');
           const taskResults = sessionEntries(scenario.sessionFile)
             .map((entry) => toolResultMessage(entry, 'task'))
             .filter(Boolean);
@@ -348,11 +379,11 @@ async function runCase({ name, out, nativeTask, nativeSkills, candidate }) {
             successfulTask: false,
           };
           writeLoadedNative({
-            out, name, record: result, scenario, candidate, nativeTask, nativeSkills, planPath,
+            out, name: id, record: result, scenario, candidate, nativeTask, nativeSkills, planPath,
             readEntry, taskCall: null, taskResult: null, boulder,
             extra: { scope: 'plan-changed block after a verified full read' },
           });
-          return { ok: true, case: name, read: result.checks.read, readDominance: result.checks.readDominance };
+          return { ok: true, case: id, read: result.checks.read, readDominance: result.checks.readDominance };
         }
 
         const taskCallEntry = await waitForSession(
@@ -381,7 +412,7 @@ async function runCase({ name, out, nativeTask, nativeSkills, candidate }) {
           `first delegation failed: ${resultText(taskMessage).slice(0, 500)}`);
 
         const loadedNative = writeLoadedNative({
-          out, name, record: result, scenario, candidate, nativeTask, nativeSkills, planPath,
+          out, name: id, record: result, scenario, candidate, nativeTask, nativeSkills, planPath,
           readEntry, taskCall, taskResult: { message: taskMessage }, boulder,
           extra: {
             scope: 'full read -> first task delegation; candidate load/routing, not version-diff',
@@ -391,9 +422,9 @@ async function runCase({ name, out, nativeTask, nativeSkills, candidate }) {
         result.checks.loadedNative = loadedNative;
         return {
           ok: true,
-          case: name,
+          case: id,
           label,
-          identity: heph.at(-1),
+          identity,
           read: result.checks.read,
           task: result.checks.taskResult,
           boulder,
@@ -402,7 +433,7 @@ async function runCase({ name, out, nativeTask, nativeSkills, candidate }) {
         } catch (error) {
           const submitLocked = readText(pane).includes('같은 세션의 실행 요청을 처리 중이에요');
           const failure = writeLoadedNative({
-            out, name, record: result, scenario, candidate, nativeTask, nativeSkills, planPath,
+            out, name: id, record: result, scenario, candidate, nativeTask, nativeSkills, planPath,
             readEntry: observedRead, taskCall: observedTaskCall, taskResult: observedTaskResult, boulder,
             extra: {
               error: String(error?.message ?? error),
@@ -421,9 +452,11 @@ async function runCase({ name, out, nativeTask, nativeSkills, candidate }) {
         }
       },
     });
+    expect(record.cleanup.removed && record.cleanup.processesAfterKill === 0, `cleanup failed: ${id}`);
     return record;
   } finally {
     await mock.close();
+    if (tui && existsSync(tui.sandbox.stateDir)) tui.sandbox.cleanup();
   }
 }
 
@@ -451,15 +484,21 @@ async function main() {
     || !existsSync(join(nativeSkills, 'ulw-execute', 'SKILL.md'))) {
     throw new Error(`native skills are incomplete: ${nativeSkills}`);
   }
-  const selected = values.case === 'all' ? CASES : values.case.split(',').map((s) => s.trim());
-  for (const name of selected) if (!CASES.includes(name)) throw new Error(`unknown case: ${name}`);
+  const selectors = values.case.split(',').map(s => s.trim());
+  const selected = new Set();
+  for (const selector of selectors) {
+    const matches = matrix.filter(item => selector === 'all' || selector === item.name || selector === item.id);
+    if (!matches.length) throw new Error(`unknown case: ${selector}`);
+    for (const item of matches) selected.add(item);
+  }
   mkdirSync(out, { recursive: true });
 
   const results = [];
-  for (const name of selected) {
+  for (const item of selected) {
+    const name = item.id;
     console.log(`[three-role] case ${name}`);
     try {
-      const record = await runCase({ name, out, nativeTask, nativeSkills, candidate });
+      const record = await runCase({ ...item, out, nativeTask, nativeSkills, candidate });
       results.push({
         name,
         ok: record.ok === true,
@@ -480,7 +519,7 @@ async function main() {
   const summary = {
     schema: 'piomo.three-role.candidate-routing.v1',
     at: new Date().toISOString(),
-    scope: 'candidate load/routing behavior; candidate bytes equal installed 5.1.81; not a version-difference verification',
+    scope: 'candidate routing and handoff in isolated mock sessions',
     candidate: { path: candidate, sha256: sha(candidate) },
     nativeSkills: {
       path: nativeSkills,
